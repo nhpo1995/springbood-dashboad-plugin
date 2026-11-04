@@ -1,6 +1,9 @@
-param([string]$TestBinary = '')
+param([string]$TestBinary = '', [string]$HostPath = '')
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path $PSScriptRoot -Parent
+if (-not $HostPath) { $HostPath = Join-Path $taskRoot 'openidea-host' }
+$HostPath = (Resolve-Path -LiteralPath $HostPath).Path
+if (-not (Test-Path -LiteralPath (Join-Path $HostPath 'src-tauri/Cargo.toml'))) { throw "Not an OpenIDEA host checkout: $HostPath" }
 $taskFixture = Join-Path $taskRoot 'openidea-plugin/fixtures/maven'
 $taskLogs = Join-Path $taskRoot '.tools'
 New-Item -ItemType Directory -Force $taskLogs | Out-Null
@@ -33,7 +36,7 @@ try {
             $env:CARGO_HOME = Join-Path $taskRoot '.tools/cargo'
             $env:RUSTUP_HOME = Join-Path $taskRoot '.tools/rustup'
             $env:PATH = "$env:CARGO_HOME/bin;$env:PATH"
-            & cargo test --manifest-path openidea-host/Cargo.toml -p ide-plugin --lib running_spring_fixture -- --ignored --nocapture
+            & cargo test --manifest-path (Join-Path $HostPath 'Cargo.toml') -p ide-plugin --lib running_spring_fixture -- --ignored --nocapture
         }
         if ($LASTEXITCODE -ne 0) { throw 'Live Actuator integration test failed' }
         Write-Output 'Verified: real Spring Boot 4.0.5, profile, beans, mappings, properties and JVM memory.'

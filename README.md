@@ -1,3 +1,13 @@
+# Spring Boot Dashboard custom for OpenIDEA
+
+This repository contains a custom OpenIDEA port of the Spring Boot Dashboard alongside its original VS Code extension. The OpenIDEA plugin is a WASM component that requires the companion [custom OpenIDEA host](https://github.com/nhpo1995/openidea) based on OpenIDEA v0.1.35. The stock OpenIDEA release cannot load the custom dashboard API.
+
+The custom dashboard provides a compact Apps tree with Run, Stop and Java Debug through OpenIDEA. Beans and endpoint mappings are discovered from Java source and open their declarations in the editor. The source scanner currently covers common Spring annotations and literal paths. Actuator snapshots are available for running applications.
+
+For prerequisites, build commands, installation, supported features and limitations, see [OpenIDEA plugin instructions](openidea-plugin/README.md). The matching custom host and dashboard source are identified by the `v0.1.35-spring.2` tag.
+
+---
+
 # Spring Boot Dashboard for VS Code
 [![Marketplace Version](https://img.shields.io/visual-studio-marketplace/v/vscjava.vscode-spring-boot-dashboard.svg)](https://marketplace.visualstudio.com/items?itemName=vscjava.vscode-spring-boot-dashboard)
 [![Installs](https://img.shields.io/visual-studio-marketplace/i/vscjava.vscode-spring-boot-dashboard.svg)](https://marketplace.visualstudio.com/items?itemName=vscjava.vscode-spring-boot-dashboard)

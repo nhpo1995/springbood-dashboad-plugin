@@ -1,0 +1,2580 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index a39ae69940023c270df2e2dd061d9633a8a561f0..c4e696469e6a42a98762a94a5384e325c65e836c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4420,11 +4420,15 @@ dependencies = [
+  "ide-core",
+  "ide-language",
+  "parking_lot",
++ "reqwest",
++ "rustls",
++ "rustls-platform-verifier",
+  "serde",
+  "serde_json",
+  "specta",
+  "tempfile",
+  "thiserror 2.0.21",
++ "tokio",
+  "toml 0.9.12+spec-1.1.0",
+  "tracing",
+  "wasmtime",
+diff --git a/crates/ide-plugin/Cargo.toml b/crates/ide-plugin/Cargo.toml
+index d6bd3055be3bc879517ade450a283e1c82e23786..b2ccd3f1efee38fc53a0a89bf3344a1bd0c5f9b6 100644
+--- a/crates/ide-plugin/Cargo.toml
++++ b/crates/ide-plugin/Cargo.toml
+@@ -15,6 +15,10 @@ toml.workspace = true
+ thiserror.workspace = true
+ tracing.workspace = true
+ parking_lot.workspace = true
++reqwest.workspace = true
++rustls.workspace = true
++rustls-platform-verifier.workspace = true
++tokio.workspace = true
+ tempfile.workspace = true
+ zip.workspace = true
+ wasmtime = { version = "49.0.4", default-features = false, features = ["runtime", "cranelift", "component-model", "std", "parallel-compilation"] }
+diff --git a/crates/ide-plugin/src/lib.rs b/crates/ide-plugin/src/lib.rs
+index dc6a3ed4e41ada6d92c95927d145904fb44c606e..f26658881138c9a7d02a5e7b34baef25dd2d5034 100644
+--- a/crates/ide-plugin/src/lib.rs
++++ b/crates/ide-plugin/src/lib.rs
+@@ -14,12 +14,14 @@
+ //! Sources: `<plugins_dir>/<id>/` (installed) and `<project>/.openidea/plugins/*/`
+ //! (dev plugins, loaded by [`PluginHost::sync_project`]).
+ 
++pub mod live;
+ mod manifest;
+ mod package;
+ mod runtime;
+ mod sandbox;
+ mod theme;
+ mod types;
++mod workbench;
+ 
+ pub use manifest::{
+     API_VERSION, CommandDecl, Contributions, FileDecl, MANIFEST_FILE, Permission, PluginManifest, ThemeDecl,
+@@ -582,6 +584,7 @@ impl PluginHost {
+     }
+ 
+     fn stop(&self, plugin: &LoadedPlugin) {
++        self.emit(None, PluginEvent::PluginReset { plugin_id: plugin.manifest.id.clone() });
+         if let Some(mut rt) = plugin.runtime.lock().take() {
+             rt.deactivate();
+         }
+@@ -590,6 +593,7 @@ impl PluginHost {
+     fn fail(&self, plugin: &LoadedPlugin, error: &str, client: Option<&str>) {
+         tracing::warn!(plugin = %plugin.manifest.id, "disabled after failure: {error}");
+         plugin.set_failed(error.to_owned());
++        self.emit(None, PluginEvent::PluginReset { plugin_id: plugin.manifest.id.clone() });
+         self.emit(
+             client,
+             PluginEvent::Notification {
+diff --git a/crates/ide-plugin/src/live.rs b/crates/ide-plugin/src/live.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f308ee4bb5256c8865eeff49a317257fe21ab429
+--- /dev/null
++++ b/crates/ide-plugin/src/live.rs
+@@ -0,0 +1,192 @@
++//! Host-owned Actuator transport. Never persists authorization headers or responses.
++
++use reqwest::{Client, Url};
++use serde_json::{Value, json};
++use std::time::Duration;
++
++pub fn validate_base(base: &str) -> Result<Url, String> {
++    if base.len() > 4096 {
++        return Err("Actuator URL is too long".into());
++    }
++    let mut url = Url::parse(base).map_err(|_| "Invalid Actuator URL")?;
++    if !matches!(url.scheme(), "http" | "https")
++        || url.host_str().is_none()
++        || !url.username().is_empty()
++        || url.password().is_some()
++        || url.query().is_some()
++        || url.fragment().is_some()
++    {
++        return Err("Use an HTTP(S) Actuator base URL without credentials, query or fragment".into());
++    }
++    let path = format!("{}/", url.path().trim_end_matches('/'));
++    url.set_path(&path);
++    Ok(url)
++}
++
++async fn get(client: &Client, base: &Url, endpoint: &str, token: Option<&str>) -> Result<Value, String> {
++    let url = base.join(endpoint).map_err(|_| "Invalid Actuator endpoint")?;
++    let mut request = client.get(url);
++    if let Some(token) = token.filter(|s| !s.is_empty()) {
++        request = request.bearer_auth(token);
++    }
++    let mut response = request.send().await.map_err(|_| format!("{endpoint}: connection failed or timed out"))?;
++    if !response.status().is_success() {
++        return Err(format!(
++            "{endpoint}: HTTP {}. Check endpoint exposure and authentication.",
++            response.status().as_u16()
++        ));
++    }
++    let mut bytes = Vec::new();
++    while let Some(chunk) = response.chunk().await.map_err(|_| format!("{endpoint}: response read failed"))? {
++        if bytes.len() + chunk.len() > 2 << 20 {
++            return Err(format!("{endpoint}: response exceeds 2 MiB"));
++        }
++        bytes.extend_from_slice(&chunk);
++    }
++    serde_json::from_slice(&bytes).map_err(|_| format!("{endpoint}: expected Actuator JSON"))
++}
++
++/// Fixed endpoint allowlist; no scripts, redirects, arbitrary request bodies or HTTP history.
++pub async fn inspect(base: &str, token: Option<&str>) -> Result<Value, String> {
++    let base = validate_base(base)?;
++    if token.is_some_and(|t| t.len() > 8192 || t.chars().any(char::is_control)) {
++        return Err("Invalid authorization token".into());
++    }
++    use rustls_platform_verifier::BuilderVerifierExt;
++    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
++    let tls = rustls::ClientConfig::builder_with_provider(provider)
++        .with_safe_default_protocol_versions()
++        .map_err(|_| "Cannot configure TLS protocols")?
++        .with_platform_verifier()
++        .map_err(|_| "Cannot configure certificate verification")?
++        .with_no_client_auth();
++    let client = Client::builder()
++        .tls_backend_preconfigured(tls)
++        .redirect(reqwest::redirect::Policy::none())
++        .timeout(Duration::from_secs(5))
++        .build()
++        .map_err(|_| "Cannot initialize Actuator client")?;
++    let mut result = json!({"memory":{}});
++    for (key, endpoint) in [("beans", "beans"), ("mappings", "mappings"), ("env", "env")] {
++        result[key] = match get(&client, &base, endpoint, token).await {
++            Ok(v) => v,
++            Err(e) => json!({"error":e}),
++        };
++    }
++    for metric in ["used", "committed", "max"] {
++        let endpoint = format!("metrics/jvm.memory.{metric}");
++        result["memory"][metric] = match get(&client, &base, &endpoint, token).await {
++            Ok(v) => v,
++            Err(e) => json!({"error":e}),
++        };
++    }
++    Ok(result)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn rejects_non_http_credentials_queries_and_fragments() {
++        for url in [
++            "file:///etc/passwd",
++            "http://user:pass@localhost/actuator",
++            "http://localhost/actuator?token=x",
++            "http://localhost/#x",
++        ] {
++            assert!(validate_base(url).is_err(), "{url}");
++        }
++        assert!(validate_base("http://127.0.0.1:8080/actuator").is_ok());
++        assert!(validate_base("https://example.test/manage/").is_ok());
++    }
++
++    #[tokio::test]
++    async fn client_fetches_bounded_json_and_does_not_follow_redirects() {
++        use std::io::{Read, Write};
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let address = listener.local_addr().unwrap();
++        let server = std::thread::spawn(move || {
++            for _ in 0..6 {
++                let (mut socket, _) = listener.accept().unwrap();
++                let mut request = [0u8; 8192];
++                let n = socket.read(&mut request).unwrap();
++                let text = String::from_utf8_lossy(&request[..n]).to_lowercase();
++                assert!(text.contains("authorization: bearer test-token"));
++                socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
++            }
++        });
++        let data = inspect(&format!("http://{address}/actuator"), Some("test-token")).await.unwrap();
++        assert!(data["beans"]["error"].as_str().unwrap().contains("HTTP 302"));
++        assert!(!data.to_string().contains("test-token"));
++        server.join().unwrap();
++    }
++
++    #[tokio::test]
++    async fn oversized_responses_are_rejected_for_every_snapshot_section() {
++        use std::io::{Read, Write};
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let address = listener.local_addr().unwrap();
++        let server = std::thread::spawn(move || {
++            let body = vec![b' '; (2 << 20) + 1];
++            for _ in 0..6 {
++                let (mut socket, _) = listener.accept().unwrap();
++                let mut request = [0; 8192];
++                socket.read(&mut request).unwrap();
++                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
++                    .unwrap();
++                // The client may close as soon as it reaches its response bound.
++                let _ = socket.write_all(&body);
++            }
++        });
++        let data = inspect(&format!("http://{address}/actuator"), None).await.unwrap();
++        for section in [
++            &data["beans"],
++            &data["mappings"],
++            &data["env"],
++            &data["memory"]["used"],
++            &data["memory"]["committed"],
++            &data["memory"]["max"],
++        ] {
++            assert!(section["error"].as_str().unwrap().contains("exceeds 2 MiB"));
++        }
++        server.join().unwrap();
++    }
++
++    #[tokio::test]
++    async fn unauthorized_endpoints_report_status_without_retaining_authorization() {
++        use std::io::{Read, Write};
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let address = listener.local_addr().unwrap();
++        let server = std::thread::spawn(move || {
++            for _ in 0..6 {
++                let (mut socket, _) = listener.accept().unwrap();
++                let mut request = [0; 8192];
++                let size = socket.read(&mut request).unwrap();
++                assert!(
++                    String::from_utf8_lossy(&request[..size])
++                        .to_lowercase()
++                        .contains("authorization: bearer fixture-only")
++                );
++                socket
++                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
++                    .unwrap();
++            }
++        });
++        let data = inspect(&format!("http://{address}/actuator"), Some("fixture-only")).await.unwrap();
++        assert!(data["beans"]["error"].as_str().unwrap().contains("HTTP 401"));
++        assert!(data["memory"]["used"]["error"].as_str().unwrap().contains("HTTP 401"));
++        assert!(!data.to_string().contains("fixture-only"));
++        server.join().unwrap();
++    }
++
++    #[tokio::test]
++    #[ignore = "requires a running Spring Boot Actuator fixture and SPRING_ACTUATOR_URL"]
++    async fn running_spring_fixture() {
++        let base = std::env::var("SPRING_ACTUATOR_URL").expect("SPRING_ACTUATOR_URL");
++        let data = inspect(&base, None).await.unwrap();
++        assert!(data["beans"]["contexts"].is_object(), "{}", data["beans"]);
++        assert!(data["mappings"]["contexts"].is_object(), "{}", data["mappings"]);
++        assert!(data["env"]["activeProfiles"].as_array().unwrap().iter().any(|p| p == "dashboard-test"));
++        assert!(data["memory"]["used"]["measurements"][0]["value"].as_f64().unwrap() > 0.0);
++    }
++}
+diff --git a/crates/ide-plugin/src/manifest.rs b/crates/ide-plugin/src/manifest.rs
+index c32ac6cadf6aba6906e7ad554f5f89d0154076a1..68b713a1f718c2535f9dbe8b681967d9a74ceee0 100644
+--- a/crates/ide-plugin/src/manifest.rs
++++ b/crates/ide-plugin/src/manifest.rs
+@@ -18,6 +18,10 @@ pub enum Permission {
+     EditorRead,
+     /// `insert-text`, `replace-selection`.
+     EditorWrite,
++    TreeUi,
++    RunAccess,
++    DebugAccess,
++    LiveAccess,
+ }
+ 
+ impl Permission {
+@@ -26,6 +30,10 @@ impl Permission {
+             Permission::ProjectRead => "project-read",
+             Permission::EditorRead => "editor-read",
+             Permission::EditorWrite => "editor-write",
++            Permission::TreeUi => "tree-ui",
++            Permission::RunAccess => "run-access",
++            Permission::DebugAccess => "debug-access",
++            Permission::LiveAccess => "live-access",
+         }
+     }
+ }
+diff --git a/crates/ide-plugin/src/runtime.rs b/crates/ide-plugin/src/runtime.rs
+index 83962044f39b7b0e3bc1f42f5ec42185ac3d4d18..882bb470689ae382483b2372f8ec9b4c1a698c34 100644
+--- a/crates/ide-plugin/src/runtime.rs
++++ b/crates/ide-plugin/src/runtime.rs
+@@ -76,6 +76,7 @@ pub(crate) struct Registrations {
+     pub commands: Vec<CommandDecl>,
+     pub languages: Vec<LanguageConfig>,
+     pub themes: Vec<ThemeDef>,
++    pub tree_ids: std::collections::BTreeSet<String>,
+ }
+ 
+ impl Registrations {
+@@ -117,6 +118,7 @@ pub(crate) fn parse_language(src: &str) -> Result<LanguageConfig, String> {
+ pub(crate) struct CallEffects {
+     pub commands_changed: bool,
+     pub themes_changed: Vec<String>,
++    pub workbench_requests: usize,
+ }
+ 
+ pub(crate) struct StoreData {
+@@ -179,6 +181,70 @@ fn clip(mut s: String, max: usize) -> String {
+ impl wit_types::Host for StoreData {}
+ 
+ impl wit_host::Host for StoreData {
++    fn workbench_request(
++        &mut self,
++        operation: String,
++        request_id: String,
++        payload: String,
++    ) -> wasmtime::Result<Result<(), String>> {
++        self.require(Permission::ProjectRead)?;
++        self.require(Permission::RunAccess)?;
++        let permission = match crate::workbench::operation_permission(&operation) {
++            Ok(p) => p,
++            Err(e) => return Ok(Err(e)),
++        };
++        self.require(permission)?;
++        if let Err(e) = crate::workbench::validate_request(&operation, &request_id, &payload) {
++            return Ok(Err(e));
++        }
++        if self.effects.workbench_requests >= 32 {
++            return Ok(Err("at most 32 workbench requests per call".into()));
++        }
++        let Some(root) = self.invocation.workspace_root.as_ref().filter(|_| self.invocation.client.is_some()) else {
++            return Ok(Err("workbench requests require an invoking project window".into()));
++        };
++        if !self.registrations.lock().commands.iter().any(|c| c.id == "host-response") {
++            return Ok(Err("register host-response before requesting workbench operations".into()));
++        }
++        self.emit(PluginEvent::WorkbenchRequest {
++            plugin_id: self.plugin_id.clone(),
++            workspace: root.into(),
++            operation,
++            request_id,
++            payload,
++        });
++        self.effects.workbench_requests += 1;
++        Ok(Ok(()))
++    }
++
++    fn publish_tree(&mut self, id: String, title: String, nodes_json: String) -> wasmtime::Result<Result<(), String>> {
++        self.require(Permission::TreeUi)?;
++        self.require(Permission::ProjectRead)?;
++        let Some(root) = self.invocation.workspace_root.as_ref().filter(|_| self.invocation.client.is_some()) else {
++            return Ok(Err("tree contributions require an invoking project window".into()));
++        };
++        let nodes = match crate::workbench::validate_tree(&id, &title, &nodes_json, &self.registrations.lock().commands)
++        {
++            Ok(nodes) => nodes,
++            Err(e) => return Ok(Err(e)),
++        };
++        {
++            let mut registrations = self.registrations.lock();
++            if registrations.tree_ids.len() >= 8 && !registrations.tree_ids.contains(&id) {
++                return Ok(Err("at most 8 tree windows per plugin".into()));
++            }
++            registrations.tree_ids.insert(id.clone());
++        }
++        self.emit(PluginEvent::TreePublished {
++            plugin_id: self.plugin_id.clone(),
++            workspace: root.into(),
++            id,
++            title,
++            nodes,
++        });
++        Ok(Ok(()))
++    }
++
+     fn log(&mut self, level: LogLevel, message: String) -> wasmtime::Result<()> {
+         let id = &self.plugin_id;
+         let message = clip(message, MAX_TEXT);
+diff --git a/crates/ide-plugin/src/types.rs b/crates/ide-plugin/src/types.rs
+index 47890f3de725d9e9013ccecc40d4120b8f7afe77..92119d665c8dcb48c1e9bf5ca2bb7fda800a6a48 100644
+--- a/crates/ide-plugin/src/types.rs
++++ b/crates/ide-plugin/src/types.rs
+@@ -118,6 +118,24 @@ pub struct PluginsSnapshot {
+ #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+ #[serde(tag = "type", rename_all = "camelCase")]
+ pub enum PluginEvent {
++    #[serde(rename_all = "camelCase")]
++    PluginReset { plugin_id: String },
++    #[serde(rename_all = "camelCase")]
++    WorkbenchRequest {
++        plugin_id: String,
++        workspace: ide_core::IpcPath,
++        operation: String,
++        request_id: String,
++        payload: String,
++    },
++    #[serde(rename_all = "camelCase")]
++    TreePublished {
++        plugin_id: String,
++        workspace: ide_core::IpcPath,
++        id: String,
++        title: String,
++        nodes: Vec<crate::workbench::PluginTreeNode>,
++    },
+     /// Plugins, their status or their commands changed: re-fetch `plugin_list`.
+     CommandsChanged,
+     #[serde(rename_all = "camelCase")]
+diff --git a/crates/ide-plugin/src/workbench.rs b/crates/ide-plugin/src/workbench.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..66061daae52109c67aff0c9e9b2e5090a45da4c2
+--- /dev/null
++++ b/crates/ide-plugin/src/workbench.rs
+@@ -0,0 +1,159 @@
++//! Bounded declarative workbench messages. Validation is independent of WASM.
++
++use crate::manifest::{CommandDecl, Permission, validate_command_id};
++use serde::{Deserialize, Serialize};
++use specta::Type;
++use std::collections::HashSet;
++
++pub const MAX_PAYLOAD: usize = 1 << 20;
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub struct PluginTreeAction {
++    pub label: String,
++    pub command: String,
++    pub arg: Option<String>,
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub struct PluginTreeNode {
++    pub id: String,
++    pub label: String,
++    #[serde(default)]
++    pub description: Option<String>,
++    #[serde(default)]
++    pub children: Vec<PluginTreeNode>,
++    #[serde(default)]
++    pub actions: Vec<PluginTreeAction>,
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++struct RequestPayload {
++    target_id: Option<String>,
++    session_id: Option<String>,
++    profiles: Option<String>,
++}
++
++pub(crate) fn operation_permission(operation: &str) -> Result<Permission, String> {
++    match operation {
++        "list-targets" | "start" | "stop" | "console" | "profiles" | "open" => Ok(Permission::RunAccess),
++        "debug" => Ok(Permission::DebugAccess),
++        "inspect" => Ok(Permission::LiveAccess),
++        _ => Err("unsupported workbench operation".into()),
++    }
++}
++
++pub(crate) fn validate_request(operation: &str, id: &str, payload: &str) -> Result<(), String> {
++    operation_permission(operation)?;
++    if id.is_empty() || id.len() > 128 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)) {
++        return Err("invalid request id".into());
++    }
++    if payload.len() > 16 << 10 {
++        return Err("request payload exceeds 16 KiB".into());
++    }
++    let p: RequestPayload = serde_json::from_str(payload).map_err(|_| "invalid workbench payload")?;
++    let valid = |s: &Option<String>| {
++        s.as_ref().is_some_and(|v| !v.is_empty() && v.len() <= 4096 && !v.chars().any(char::is_control))
++    };
++    match operation {
++        "list-targets" if p.target_id.is_none() && p.session_id.is_none() && p.profiles.is_none() => {}
++        "start" | "debug" | "profiles" if valid(&p.target_id) && p.session_id.is_none() => {}
++        "stop" | "console" | "open" | "inspect"
++            if valid(&p.session_id) && p.target_id.is_none() && p.profiles.is_none() => {}
++        _ => return Err("missing or invalid target/session identifier".into()),
++    }
++    if p.profiles.as_ref().is_some_and(|v| v.len() > 1024 || v.chars().any(char::is_control)) {
++        return Err("invalid active profiles".into());
++    }
++    Ok(())
++}
++
++pub(crate) fn validate_tree(
++    id: &str,
++    title: &str,
++    json: &str,
++    commands: &[CommandDecl],
++) -> Result<Vec<PluginTreeNode>, String> {
++    validate_command_id(id)?;
++    if title.trim().is_empty() || title.len() > 256 || json.len() > MAX_PAYLOAD {
++        return Err("invalid tree title or oversized payload".into());
++    }
++    let nodes: Vec<PluginTreeNode> = serde_json::from_str(json).map_err(|e| format!("invalid tree: {e}"))?;
++    let mut seen = HashSet::new();
++    fn visit(
++        nodes: &[PluginTreeNode],
++        depth: usize,
++        seen: &mut HashSet<String>,
++        commands: &[CommandDecl],
++    ) -> Result<(), String> {
++        if depth > 12 {
++            return Err("tree nesting exceeds 12 levels".into());
++        }
++        for n in nodes {
++            if n.id.is_empty()
++                || n.id.len() > 4096
++                || n.label.len() > 4096
++                || n.description.as_ref().is_some_and(|d| d.len() > 4096)
++                || !seen.insert(n.id.clone())
++                || seen.len() > 2000
++            {
++                return Err("invalid or duplicate tree node, or more than 2000 nodes".into());
++            }
++            if n.actions.len() > 12 {
++                return Err("too many node actions".into());
++            }
++            for a in &n.actions {
++                if a.label.is_empty()
++                    || a.label.len() > 256
++                    || a.arg.as_ref().is_some_and(|s| s.len() > 4096)
++                    || !commands.iter().any(|c| c.id == a.command)
++                {
++                    return Err("invalid action or unregistered plugin command".into());
++                }
++            }
++            visit(&n.children, depth + 1, seen, commands)?;
++        }
++        Ok(())
++    }
++    visit(&nodes, 0, &mut seen, commands)?;
++    Ok(nodes)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::manifest::CommandDecl;
++
++    fn commands() -> Vec<CommandDecl> {
++        vec![CommandDecl { id: "run".into(), title: "Run".into(), category: None }]
++    }
++
++    #[test]
++    fn rejects_guest_shell_payloads_and_unknown_operations() {
++        assert!(validate_request("start", "r1", r#"{"targetId":"boot:api"}"#).is_ok());
++        assert!(validate_request("start", "r1", r#"{"command":"cmd.exe"}"#).is_err());
++        assert!(validate_request("shell", "r1", "{}").is_err());
++        assert!(validate_request("stop", "r1", r#"{"sessionId":"s1"}"#).is_ok());
++        assert!(validate_request("start", "r1", "{}").is_err());
++        assert!(validate_request("list-targets", "", "{}").is_err());
++    }
++
++    #[test]
++    fn trees_only_reference_registered_commands() {
++        let valid = r#"[{"id":"app","label":"API","actions":[{"label":"Run","command":"run","arg":"{}"}]}]"#;
++        assert!(validate_tree("apps", "Apps", valid, &commands()).is_ok());
++        assert!(
++            validate_tree("apps", "Apps", &valid.replace("\"command\":\"run\"", "\"command\":\"shell\""), &commands())
++                .is_err()
++        );
++        assert!(validate_tree("../apps", "Apps", valid, &commands()).is_err());
++    }
++
++    #[test]
++    fn trees_reject_duplicate_ids_and_excessive_text() {
++        assert!(validate_tree("apps", "Apps", r#"[{"id":"x","label":"A"},{"id":"x","label":"B"}]"#, &[]).is_err());
++        assert!(validate_tree("apps", "Apps", &"x".repeat(MAX_PAYLOAD + 1), &[]).is_err());
++    }
++}
+diff --git a/crates/ide-plugin/tests/dashboard.rs b/crates/ide-plugin/tests/dashboard.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ec96046342859ffb8581ec95d93b3c06f131465
+--- /dev/null
++++ b/crates/ide-plugin/tests/dashboard.rs
+@@ -0,0 +1,134 @@
++//! Real WASM request/reply tests. Set SPRING_DASHBOARD_PACKAGE to the built package directory.
++use ide_plugin::*;
++use parking_lot::Mutex;
++use serde_json::json;
++use std::{path::PathBuf, sync::Arc};
++
++fn package() -> PathBuf {
++    std::env::var_os("SPRING_DASHBOARD_PACKAGE").map(PathBuf::from).unwrap_or_else(|| {
++        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../openidea-plugin/dist/spring-boot-dashboard")
++    })
++}
++
++#[test]
++fn dashboard_component_publishes_real_app_actions_and_rejects_stale_reply() {
++    let dir = tempfile::tempdir().unwrap();
++    let events = Arc::new(Mutex::new(Vec::new()));
++    let sink = {
++        let events = events.clone();
++        move |client: Option<&str>, e| events.lock().push((client.map(str::to_owned), e))
++    };
++    let host = PluginHost::new(dir.path().join("plugins"), Arc::new(sink), Limits::default()).unwrap();
++    let info = host
++        .install_from_dir(&package())
++        .expect("Build the dashboard package first using scripts/build-openidea-plugin.ps1");
++    assert_eq!(info.status, PluginStatus::Active, "{:?}", info.error);
++    let invocation = || Invocation {
++        client: Some("window-a".into()),
++        workspace_root: Some(dir.path().to_owned()),
++        buffer_text: None,
++    };
++    host.run_command(&info.id, "refresh", None, invocation()).unwrap();
++    let events_so_far = events.lock().clone();
++    let (request_id, workspace) = events_so_far
++        .iter()
++        .find_map(|(client, e)| match e {
++            PluginEvent::WorkbenchRequest { request_id, workspace, operation, .. } if operation == "list-targets" => {
++                assert_eq!(client.as_deref(), Some("window-a"));
++                Some((request_id.clone(), workspace.clone()))
++            }
++            _ => None,
++        })
++        .expect("plugin must request the real host targets");
++    events.lock().clear();
++    let reply = json!({"requestId":request_id,"workspace":workspace,"operation":"list-targets","data":[{"id":"boot:api","name":"API","module":"api","state":"stopped","sessionId":null}],"error":null}).to_string();
++    host.run_command(&info.id, "host-response", Some(&reply), invocation()).unwrap();
++    assert!(events.lock().iter().any(|(_,e)| matches!(e, PluginEvent::TreePublished { nodes,.. } if nodes.len() == 2 && nodes[1].actions.iter().any(|a| a.command == "debug"))));
++    events.lock().clear();
++    host.run_command(&info.id, "host-response", Some(&reply), invocation()).unwrap();
++    assert!(events.lock().is_empty(), "duplicate/stale replies cannot publish UI");
++}
++
++#[test]
++fn dashboard_missing_run_permission_traps_before_dispatch() {
++    let dir = tempfile::tempdir().unwrap();
++    let src = dir.path().join("source");
++    std::fs::create_dir_all(src.join("dist")).unwrap();
++    let manifest = std::fs::read_to_string(package().join("plugin.toml")).unwrap().replace("\"run-access\", ", "");
++    std::fs::write(src.join("plugin.toml"), manifest).unwrap();
++    std::fs::copy(package().join("dist/plugin.wasm"), src.join("dist/plugin.wasm")).unwrap();
++    let events = Arc::new(Mutex::new(Vec::new()));
++    let sink = {
++        let events = events.clone();
++        move |_: Option<&str>, e| events.lock().push(e)
++    };
++    let host = PluginHost::new(dir.path().join("plugins"), Arc::new(sink), Limits::default()).unwrap();
++    host.install_from_dir(&src).unwrap();
++    let err = host
++        .run_command(
++            "spring-boot-dashboard",
++            "refresh",
++            None,
++            Invocation { client: Some("a".into()), workspace_root: Some(dir.path().to_owned()), buffer_text: None },
++        )
++        .unwrap_err();
++    assert!(err.message.contains("run-access"));
++    assert!(!events.lock().iter().any(|e| matches!(e, PluginEvent::WorkbenchRequest { .. })));
++}
++
++#[test]
++fn dashboard_requests_from_two_project_windows_do_not_cancel_each_other() {
++    let dir = tempfile::tempdir().unwrap();
++    let events = Arc::new(Mutex::new(Vec::new()));
++    let sink = {
++        let events = events.clone();
++        move |_: Option<&str>, e| events.lock().push(e)
++    };
++    let host = PluginHost::new(dir.path().join("plugins"), Arc::new(sink), Limits::default()).unwrap();
++    host.install_from_dir(&package()).unwrap();
++    let invocation = |root: &str| Invocation {
++        client: Some(root.into()),
++        workspace_root: Some(dir.path().join(root)),
++        buffer_text: None,
++    };
++    host.run_command("spring-boot-dashboard", "refresh", None, invocation("a")).unwrap();
++    let (request_id, workspace) = events
++        .lock()
++        .iter()
++        .find_map(|e| match e {
++            PluginEvent::WorkbenchRequest { request_id, workspace, .. } => {
++                Some((request_id.clone(), workspace.clone()))
++            }
++            _ => None,
++        })
++        .unwrap();
++    host.run_command("spring-boot-dashboard", "refresh", None, invocation("b")).unwrap();
++    events.lock().clear();
++    let reply = json!({"requestId":request_id,"workspace":workspace,"operation":"list-targets","data":[],"error":null})
++        .to_string();
++    host.run_command("spring-boot-dashboard", "host-response", Some(&reply), invocation("a")).unwrap();
++    assert!(
++        events.lock().iter().any(|e| matches!(e, PluginEvent::TreePublished { .. })),
++        "another workspace erased the pending request"
++    );
++}
++
++#[test]
++fn reloading_a_plugin_invalidates_its_ui_even_when_it_remains_active() {
++    let dir = tempfile::tempdir().unwrap();
++    let events = Arc::new(Mutex::new(Vec::new()));
++    let sink = {
++        let events = events.clone();
++        move |_: Option<&str>, e| events.lock().push(e)
++    };
++    let host = PluginHost::new(dir.path().join("plugins"), Arc::new(sink), Limits::default()).unwrap();
++    host.install_from_dir(&package()).unwrap();
++    events.lock().clear();
++    host.reload("spring-boot-dashboard").unwrap();
++    assert!(
++        events
++            .lock()
++            .iter()
++            .any(|e| matches!(e,PluginEvent::PluginReset { plugin_id } if plugin_id=="spring-boot-dashboard"))
++    );
++}
+diff --git a/src-tauri/src/commands/mod.rs b/src-tauri/src/commands/mod.rs
+index f0066101e9fc37c3e4d0e59e3344defe6c0057e8..f2c739ba70d473fabfe40aa2b1d604c166191091 100644
+--- a/src-tauri/src/commands/mod.rs
++++ b/src-tauri/src/commands/mod.rs
+@@ -422,6 +422,7 @@ pub fn builder() -> tauri_specta::Builder<tauri::Wry> {
+         plugin::plugin_uninstall,
+         plugin::plugin_reload,
+         plugin::plugin_run_command,
++        plugin::plugin_live_inspect,
+         plugin::plugin_set_active_file,
+         plugin::plugin_set_theme,
+         plugin::plugin_set_theme_frame,
+diff --git a/src-tauri/src/commands/plugin.rs b/src-tauri/src/commands/plugin.rs
+index 6c91ad079a6d6fce964fe22be9ce83818c89d1a6..b05868a821521b93dae996e1812857945dd84a50 100644
+--- a/src-tauri/src/commands/plugin.rs
++++ b/src-tauri/src/commands/plugin.rs
+@@ -139,6 +139,11 @@ pub async fn plugin_run_command(
+ ) -> IdeResult<Option<String>> {
+     let host = state.plugins.clone();
+     let project = state.project(window.label()).ok();
++    if let Some(project) = &project {
++        if !state.host.trust.trusted(&project.root)? {
++            return Err(IdeError::unavailable("Project execution is restricted"));
++        }
++    }
+     let invocation = Invocation {
+         client: Some(window.label().to_owned()),
+         workspace_root: project.as_ref().map(|p| p.root.clone()),
+@@ -150,6 +155,38 @@ pub async fn plugin_run_command(
+     blocking(move || host.run_command(&plugin_id, &command_id, arg.as_deref(), invocation)).await
+ }
+ 
++/// Live inspection is initiated by the host UI; secrets never enter plugin state or HTTP history.
++#[tauri::command]
++#[specta::specta]
++pub async fn plugin_live_inspect(
++    window: Window,
++    state: State<'_, AppState>,
++    plugin_id: String,
++    base_url: String,
++    token: Option<String>,
++) -> IdeResult<String> {
++    let project = state.project(window.label())?;
++    if !state.host.trust.trusted(&project.root)? {
++        return Err(IdeError::unavailable("Project execution is restricted"));
++    }
++    let info = state
++        .plugins
++        .list(Some(&project.root))
++        .plugins
++        .into_iter()
++        .find(|p| p.id == plugin_id)
++        .ok_or_else(|| IdeError::unavailable("Plugin is no longer available"))?;
++    if info.status != ide_plugin::PluginStatus::Active
++        || !info.permissions.contains(&ide_plugin::Permission::LiveAccess)
++    {
++        return Err(IdeError::unavailable("Plugin lacks live-access permission"));
++    }
++    ide_plugin::live::inspect(&base_url, token.as_deref())
++        .await
++        .map(|value| value.to_string())
++        .map_err(IdeError::internal)
++}
++
+ /// The UI reports the focused editor's file (`active-file` for plugins).
+ #[tauri::command]
+ #[specta::specta]
+diff --git a/src-tauri/src/commands/window.rs b/src-tauri/src/commands/window.rs
+index b655bf6e4350d5699b9475770782ed97471a256b..ac6024f70f69d386231b797966038feb22769004 100644
+--- a/src-tauri/src/commands/window.rs
++++ b/src-tauri/src/commands/window.rs
+@@ -270,7 +270,7 @@ pub struct BuildInfo {
+ #[specta::specta]
+ pub fn app_build_info(app: AppHandle) -> BuildInfo {
+     BuildInfo {
+-        version: env!("CARGO_PKG_VERSION").into(),
++        version: app.package_info().version.to_string(),
+         build: option_env!("OPENIDEA_BUILD").unwrap_or("dev").into(),
+         profile: if cfg!(debug_assertions) { "debug" } else { "release" }.into(),
+         os: std::env::consts::OS.into(),
+@@ -305,15 +305,7 @@ fn update_endpoint_env() -> Option<String> {
+ /// tauri.conf.json, or the `OPENIDEA_UPDATE_ENDPOINT` environment variable. Empty by
+ /// default, and "Check for Updates…" is hidden then.
+ pub fn updates_configured<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
+-    let in_config = app
+-        .config()
+-        .plugins
+-        .0
+-        .get("updater")
+-        .and_then(|u| u.get("endpoints"))
+-        .and_then(|e| e.as_array())
+-        .is_some_and(|e| !e.is_empty());
+-    in_config || update_endpoint_env().is_some()
++    crate::update_policy::updates_configured(app.config(), update_endpoint_env().as_deref())
+ }
+ 
+ fn updater(app: &AppHandle) -> IdeResult<Option<tauri_plugin_updater::Updater>> {
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 478b25f43ff5ac83a26f5b95203b31af0e177938..a0f0b50c2749df33a6358745da509261b91f2e3c 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -20,6 +20,7 @@ mod state;
+ mod theme_frame;
+ #[cfg(target_os = "macos")]
+ mod titlebar;
++mod update_policy;
+ mod window_groups;
+ #[cfg(any(windows, test))]
+ mod window_work_area;
+@@ -88,9 +89,11 @@ pub fn run() {
+             .map_label(|l| if windows::is_settings_window(l) { "settings" } else { l })
+             .build(),
+     );
+-    let app = app
+-        // Inert until an endpoint is configured (see `commands::window::app_check_update`).
+-        .plugin(tauri_plugin_updater::Builder::new().build());
++    let app = if update_policy::allows_updates(context.config()) {
++        app.plugin(tauri_plugin_updater::Builder::new().build())
++    } else {
++        app
++    };
+     // E2E automation bridge (Tauri MCP), debug builds only, localhost only.
+     #[cfg(debug_assertions)]
+     let app = app.plugin(tauri_plugin_mcp_bridge::Builder::new().bind_address("127.0.0.1").build());
+diff --git a/src-tauri/src/update_policy.rs b/src-tauri/src/update_policy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e814d2f7c483216faf70a743909763955e13e3ee
+--- /dev/null
++++ b/src-tauri/src/update_policy.rs
+@@ -0,0 +1,59 @@
++//! Update endpoint policy shared by native checks and workbench capabilities.
++
++pub(crate) fn allows_updates(config: &tauri::Config) -> bool {
++    !config
++        .plugins
++        .0
++        .get("spring-dashboard")
++        .and_then(|value| value.get("disable-updates"))
++        .and_then(|value| value.as_bool())
++        .unwrap_or(false)
++}
++
++pub(crate) fn updates_configured(config: &tauri::Config, endpoint_env: Option<&str>) -> bool {
++    if !allows_updates(config) {
++        return false;
++    }
++    let in_config = config
++        .plugins
++        .0
++        .get("updater")
++        .and_then(|u| u.get("endpoints"))
++        .and_then(|e| e.as_array())
++        .is_some_and(|e| !e.is_empty());
++    in_config || endpoint_env.is_some_and(|s| !s.trim().is_empty())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn config(custom: bool) -> tauri::Config {
++        serde_json::from_value(json!({
++            "identifier": "ai.test.openidea",
++            "plugins": {
++                "updater": { "endpoints": ["https://example.test/latest.json"] },
++                "spring-dashboard": { "disable-updates": custom }
++            }
++        }))
++        .unwrap()
++    }
++
++    #[test]
++    fn custom_edition_rejects_stock_and_environment_update_endpoints() {
++        let custom = config(true);
++        assert!(!allows_updates(&custom));
++        assert!(!updates_configured(&custom, None));
++        assert!(!updates_configured(&custom, Some("https://example.test/override.json")));
++    }
++
++    #[test]
++    fn stock_edition_keeps_configured_and_environment_updates() {
++        assert!(allows_updates(&config(false)));
++        assert!(updates_configured(&config(false), None));
++        assert!(updates_configured(&tauri::Config::default(), Some("https://example.test/override.json")));
++        assert!(!updates_configured(&tauri::Config::default(), None));
++        assert!(!updates_configured(&tauri::Config::default(), Some("  ")));
++    }
++}
+diff --git a/src-tauri/tauri.spring-dashboard.conf.json b/src-tauri/tauri.spring-dashboard.conf.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..3614239727eb8c54142f13f7450d250d76988c98
+--- /dev/null
++++ b/src-tauri/tauri.spring-dashboard.conf.json
+@@ -0,0 +1,15 @@
++{
++  "productName": "OpenIDEA Spring Dashboard",
++  "identifier": "ai.nhpo1995.openidea.spring-dashboard",
++  "version": "0.1.35-spring.1",
++  "bundle": {
++    "createUpdaterArtifacts": false,
++    "shortDescription": "OpenIDEA with Spring Boot Dashboard plugin APIs"
++  },
++  "plugins": {
++    "updater": null,
++    "spring-dashboard": {
++      "disable-updates": true
++    }
++  }
++}
+diff --git a/src/bindings.ts b/src/bindings.ts
+index 31aa20b463c4ae2b56ca7287dcf762bdf9387bc0..9094f0fb801d83dcb7984ebb7b9df51a64284d81 100644
+--- a/src/bindings.ts
++++ b/src/bindings.ts
+@@ -875,6 +875,8 @@ export const commands = {
+ 	pluginReload: (id: string) => typedError<PluginInfo, IdeError>(__TAURI_INVOKE("plugin_reload", { id })),
+ 	/**  Runs a plugin command in the context of this window's project. */
+ 	pluginRunCommand: (pluginId: string, commandId: string, arg: string | null) => typedError<string | null, IdeError>(__TAURI_INVOKE("plugin_run_command", { pluginId, commandId, arg })),
++	/**  Live inspection is initiated by the host UI; secrets never enter plugin state or HTTP history. */
++	pluginLiveInspect: (pluginId: string, baseUrl: string, token: string | null) => typedError<string, IdeError>(__TAURI_INVOKE("plugin_live_inspect", { pluginId, baseUrl, token })),
+ 	/**  The UI reports the focused editor's file (`active-file` for plugins). */
+ 	pluginSetActiveFile: (path: string | null) => __TAURI_INVOKE<void>("plugin_set_active_file", { path }),
+ 	/**  Selects a plugin theme; both `None` restores the built-in theme. */
+@@ -4709,10 +4711,10 @@ export type Permission =
+ /**  `active-file`. */
+ "editor-read" | 
+ /**  `insert-text`, `replace-selection`. */
+-"editor-write";
++"editor-write" | "tree-ui" | "run-access" | "debug-access" | "live-access";
+ 
+ /**  Backend → UI notifications (Tauri event `ide://plugin`). */
+-export type PluginEvent = 
++export type PluginEvent = { type: "pluginReset"; pluginId: string } | { type: "workbenchRequest"; pluginId: string; workspace: IpcPath; operation: string; requestId: string; payload: string } | { type: "treePublished"; pluginId: string; workspace: IpcPath; id: string; title: string; nodes: PluginTreeNode[] } | 
+ /**  Plugins, their status or their commands changed: re-fetch `plugin_list`. */
+ { type: "commandsChanged" } | { type: "notification"; pluginId: string; level: NotificationLevel; title: string; body: string } | { type: "insertText"; pluginId: string; text: string } | { type: "replaceSelection"; pluginId: string; text: string } | { type: "themeChanged"; theme: ActiveTheme | null };
+ 
+@@ -4764,6 +4766,20 @@ export type PluginTheme = {
+ 	kind: ThemeKind,
+ };
+ 
++export type PluginTreeAction = {
++	label: string,
++	command: string,
++	arg: string | null,
++};
++
++export type PluginTreeNode = {
++	id: string,
++	label: string,
++	description?: string | null,
++	children?: PluginTreeNode[],
++	actions?: PluginTreeAction[],
++};
++
+ export type PluginsSnapshot = {
+ 	plugins: PluginInfo[],
+ 	activeTheme: ActiveTheme | null,
+diff --git a/src/features/plugins/PluginsPage.tsx b/src/features/plugins/PluginsPage.tsx
+index 8d496a3fb6069b352a7933dbd3e62d6b49b532f5..8ca5afa17619ae9ce118f144260c802c5b484c90 100644
+--- a/src/features/plugins/PluginsPage.tsx
++++ b/src/features/plugins/PluginsPage.tsx
+@@ -52,6 +52,10 @@ export const PERMISSION_TEXT: Record<Permission, string> = {
+   "project-read": "Read files inside the open project",
+   "editor-read": "See which file is open in the editor",
+   "editor-write": "Insert text into the active editor",
++  "tree-ui": "Display declarative tool windows",
++  "run-access": "Launch and manage this plugin's Spring Boot sessions",
++  "debug-access": "Launch Spring Boot sessions with the Java debugger",
++  "live-access": "Inspect Actuator data using a host-owned connection",
+ };
+ 
+ export const NO_REPOSITORY = "There is no online plugin repository";
+diff --git a/src/features/plugins/bridge.ts b/src/features/plugins/bridge.ts
+index a5580d7eb1c8f4d9900c59b4def818adac7d7f84..a0d4dbfecebb40c5bb2bdd86206597e80dd110c7 100644
+--- a/src/features/plugins/bridge.ts
++++ b/src/features/plugins/bridge.ts
+@@ -12,6 +12,7 @@ import { applyThemeAttributes, currentThemeId, syncWindowBackground, windowBackg
+ import { pluginsBackend } from "./backend";
+ import { refreshPlugins, runPluginCommand, usePlugins } from "./store";
+ import { tx } from "@/platform/i18n";
++import { startWorkbenchBridge } from "./workbench";
+ 
+ export const pluginActionId = (pluginId: string, commandId: string) => `plugin.${pluginId}.${commandId}`;
+ 
+@@ -256,6 +257,7 @@ export function startPluginBridge(): () => void {
+     syncPluginActions(),
+     trackPluginTheme(),
+     trackActiveFile(),
++    startWorkbenchBridge(),
+   ];
+   return () => {
+     if (refreshTimer) clearTimeout(refreshTimer);
+diff --git a/src/features/plugins/workbench/TreeWindow.module.css b/src/features/plugins/workbench/TreeWindow.module.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7175c89d19662b260c3f363778af6349e8baa03
+--- /dev/null
++++ b/src/features/plugins/workbench/TreeWindow.module.css
+@@ -0,0 +1,55 @@
++.root {
++  height: 100%;
++  overflow: auto;
++  padding: 8px;
++}
++.root ul {
++  list-style: none;
++  padding-left: 14px;
++  margin: 0;
++}
++.root > ul {
++  padding-left: 0;
++}
++.node {
++  padding: 6px 0;
++  overflow-wrap: anywhere;
++}
++.label,
++.node summary {
++  display: flex;
++  gap: 6px;
++  flex-wrap: wrap;
++  align-items: baseline;
++}
++.node summary {
++  cursor: pointer;
++  display: list-item;
++}
++.description {
++  opacity: 0.65;
++  margin-left: 6px;
++}
++.actions {
++  display: flex;
++  gap: 4px;
++  flex-wrap: wrap;
++  margin-top: 4px;
++}
++.actions button {
++  font: inherit;
++  color: inherit;
++  border: 1px solid var(--border);
++  background: var(--bg-app);
++  border-radius: 3px;
++  cursor: pointer;
++  padding: 2px 6px;
++}
++.actions button:disabled {
++  opacity: 0.5;
++  cursor: default;
++}
++.empty {
++  padding: 12px;
++  opacity: 0.65;
++}
+diff --git a/src/features/plugins/workbench/TreeWindow.test.tsx b/src/features/plugins/workbench/TreeWindow.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffaa9b18161688d0cb57cca32437bf044cae5ce2
+--- /dev/null
++++ b/src/features/plugins/workbench/TreeWindow.test.tsx
+@@ -0,0 +1,51 @@
++import { act, render, screen } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { afterEach, expect, it } from "vitest";
++import { acceptTree, clearPluginTrees, PluginTreeWindow, usePluginTrees } from "./TreeWindow";
++import { createMemoryPluginsBackend, setPluginsBackend } from "../backend";
++import { usePlugins } from "../store";
++import { provideNotificationService } from "@/workbench/contributions";
++
++afterEach(() => {
++  clearPluginTrees();
++  setPluginsBackend(null);
++});
++it("renders text safely and dispatches registered actions", async () => {
++  const calls: string[] = [];
++  const backend = createMemoryPluginsBackend();
++  backend.runCommand = async (_plugin, command, arg) => {
++    calls.push(`${command}:${arg}`);
++    return null;
++  };
++  setPluginsBackend(backend);
++  provideNotificationService({ notify: () => {} });
++  const plugin = { ...(await backend.list()).plugins[0]!, commands: [{ id: "run", title: "Run", category: null }] };
++  usePlugins.setState({ plugins: [plugin] });
++  acceptTree({
++    pluginId: plugin.id,
++    workspace: "/p",
++    id: "apps",
++    title: "Spring",
++    nodes: [
++      {
++        id: "app",
++        label: "<script>bad</script>",
++        description: "stopped",
++        children: [],
++        actions: [{ label: "Run", command: "run", arg: "api" }],
++      },
++    ],
++  });
++  render(<PluginTreeWindow id={`plugin.${plugin.id}.apps`} />);
++  expect(screen.getByText("<script>bad</script>")).toBeVisible();
++  await userEvent.click(screen.getByRole("button", { name: "Run" }));
++  expect(calls).toEqual(["run:api"]);
++  act(() => clearPluginTrees(plugin.id));
++  expect(usePluginTrees.getState().trees.size).toBe(0);
++});
++
++it("does not accept a contribution from an inactive plugin", () => {
++  usePlugins.setState({ plugins: [] });
++  acceptTree({ pluginId: "missing", workspace: "/p", id: "apps", title: "Spring", nodes: [] });
++  expect(usePluginTrees.getState().trees.size).toBe(0);
++});
+diff --git a/src/features/plugins/workbench/TreeWindow.tsx b/src/features/plugins/workbench/TreeWindow.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..be832eff7f88d4da31a9ff824bf58adf8e0a4586
+--- /dev/null
++++ b/src/features/plugins/workbench/TreeWindow.tsx
+@@ -0,0 +1,124 @@
++import { create } from "zustand";
++import { registerToolWindow } from "@/workbench/contributions";
++import { runPluginCommand, usePlugins } from "../store";
++import styles from "./TreeWindow.module.css";
++import { T } from "@/ui/T";
++import { tx } from "@/platform/i18n";
++import type { PluginTreeNode } from "@/bindings";
++
++export interface TreeAction {
++  label: string;
++  command: string;
++  arg: string | null;
++}
++export interface TreeNode {
++  id: string;
++  label: string;
++  description: string | null;
++  children: TreeNode[];
++  actions: TreeAction[];
++}
++export interface PluginTree {
++  pluginId: string;
++  workspace: string;
++  id: string;
++  title: string;
++  nodes: TreeNode[];
++}
++export const usePluginTrees = create<{ trees: ReadonlyMap<string, PluginTree> }>(() => ({ trees: new Map() }));
++const registrations = new Map<string, () => void>();
++
++export function acceptTree(tree: Omit<PluginTree, "nodes"> & { nodes: PluginTreeNode[] }) {
++  if (!usePlugins.getState().plugins.some((p) => p.id === tree.pluginId && p.status === "active")) return;
++  const id = `plugin.${tree.pluginId}.${tree.id}`;
++  const previous = usePluginTrees.getState().trees.get(id);
++  if (previous?.title !== tree.title || !registrations.has(id)) {
++    registrations.get(id)?.();
++    registrations.set(
++      id,
++      registerToolWindow({ id, title: tree.title, icon: "spring-boot", anchor: "left", component: PluginTreeWindow }),
++    );
++  }
++  const normalize = (node: PluginTreeNode): TreeNode => ({
++    id: node.id,
++    label: node.label,
++    description: node.description ?? null,
++    children: (node.children ?? []).map(normalize),
++    actions: (node.actions ?? []).map((action) => ({ ...action, arg: action.arg ?? null })),
++  });
++  usePluginTrees.setState((s) => ({ trees: new Map(s.trees).set(id, { ...tree, nodes: tree.nodes.map(normalize) }) }));
++}
++
++export function clearPluginTrees(pluginId?: string) {
++  const trees = new Map(usePluginTrees.getState().trees);
++  for (const [id, tree] of trees)
++    if (!pluginId || tree.pluginId === pluginId) {
++      registrations.get(id)?.();
++      registrations.delete(id);
++      trees.delete(id);
++    }
++  usePluginTrees.setState({ trees });
++}
++
++function Node({ node, pluginId }: { node: TreeNode; pluginId: string }) {
++  const commands = usePlugins((s) => s.plugins.find((p) => p.id === pluginId)?.commands);
++  const actions = (
++    <span className={styles.actions}>
++      {node.actions.map((action, index) => (
++        <button
++          key={index}
++          type="button"
++          disabled={!commands?.some((c) => c.id === action.command)}
++          onClick={() => void runPluginCommand(pluginId, action.command, action.arg)}
++        >
++          {tx(action.label)}
++        </button>
++      ))}
++    </span>
++  );
++  const label = (
++    <>
++      <span>{node.label}</span>
++      {node.description && <small className={styles.description}>{node.description}</small>}
++    </>
++  );
++  return (
++    <li className={styles.node}>
++      {node.children.length ? (
++        <details>
++          <summary>{label}</summary>
++          {actions}
++          <ul>
++            {node.children.map((child) => (
++              <Node key={child.id} node={child} pluginId={pluginId} />
++            ))}
++          </ul>
++        </details>
++      ) : (
++        <>
++          <div className={styles.label}>{label}</div>
++          {actions}
++        </>
++      )}
++    </li>
++  );
++}
++
++export function PluginTreeWindow({ id }: { id: string }) {
++  const tree = usePluginTrees((s) => s.trees.get(id));
++  if (!tree)
++    return (
++      <p className={styles.empty}>
++        <T>No data. Refresh the dashboard to load this project.</T>
++      </p>
++    );
++  return (
++    <div className={styles.root}>
++      <ul aria-label={tree.title}>
++        {tree.nodes.map((node) => (
++          <Node key={node.id} node={node} pluginId={tree.pluginId} />
++        ))}
++      </ul>
++    </div>
++  );
++}
+diff --git a/src/features/plugins/workbench/adapter.test.ts b/src/features/plugins/workbench/adapter.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..809bdbcf2d0c52f0b4ef5d8460453fb3897b88dd
+--- /dev/null
++++ b/src/features/plugins/workbench/adapter.test.ts
+@@ -0,0 +1,87 @@
++import { afterEach, expect, it } from "vitest";
++import type { RunConfig, Settings } from "@/bindings";
++import { useProject } from "@/platform/project";
++import { provideRunWorkbenchService, type WorkbenchRunSession } from "@/workbench/runService";
++import { createMemoryPluginsBackend, setPluginsBackend } from "../backend";
++import { usePlugins } from "../store";
++import { createWorkbenchPort } from "./adapter";
++import { WorkbenchController, type Reply } from "./controller";
++
++let releaseService: (() => void) | undefined;
++afterEach(() => {
++  releaseService?.();
++  useProject.setState({ project: null });
++  usePlugins.setState({ plugins: [] });
++  setPluginsBackend(null);
++});
++
++it("launches and stops dashboard targets through the workbench Run service", async () => {
++  const config: RunConfig = {
++    id: "boot:api",
++    name: "API",
++    kind: "spring-boot",
++    command: "java",
++    args: [],
++    cwd: "/project",
++    env: {},
++    detected: true,
++    isTest: false,
++    debugAdapter: "java-debug",
++    params: { mainClass: "demo.App" },
++  };
++  let sessions: WorkbenchRunSession[] = [];
++  releaseService = provideRunWorkbenchService({
++    targets: async () => [config],
++    sessions: () => sessions,
++    start: async (launch) => {
++      sessions = [{ id: "run:1", config: launch, status: "running", httpPort: 8080 }];
++      return "run:1";
++    },
++    stop: async (id) => {
++      sessions = sessions.map((s) => (s.id === id ? { ...s, status: "finished" } : s));
++    },
++    show: () => {},
++    prompt: async () => null,
++    openUrl: async () => {},
++    subscribe: () => () => {},
++  });
++  useProject.setState({
++    project: {
++      root: "/project",
++      name: "project",
++      trusted: true,
++      isGit: false,
++      settings: {} as Settings,
++    },
++  });
++  const backend = createMemoryPluginsBackend();
++  const plugin = { ...(await backend.list()).plugins[0]!, id: "spring" };
++  usePlugins.setState({ plugins: [plugin] });
++  const replies: Reply[] = [];
++  backend.runCommand = async (_plugin, _command, arg) => {
++    replies.push(JSON.parse(arg!) as Reply);
++    return null;
++  };
++  setPluginsBackend(backend);
++  const controller = new WorkbenchController(createWorkbenchPort());
++  let sequence = 0;
++  const request = (operation: string, payload: object) =>
++    controller.handle({
++      pluginId: "spring",
++      workspace: "/project",
++      operation,
++      requestId: String(++sequence),
++      payload: JSON.stringify(payload),
++    });
++  await request("start", { targetId: "boot:api" });
++  expect(replies.at(-1)).toMatchObject({ error: null, data: { sessionId: "run:1" } });
++  await request("list-targets", {});
++  expect(replies.at(-1)?.data).toEqual([
++    { id: "boot:api", name: "API", module: "/project", state: "running", sessionId: "run:1", runnable: true },
++  ]);
++  await request("stop", { sessionId: "run:1" });
++  await request("list-targets", {});
++  expect(replies.at(-1)?.data).toMatchObject([{ state: "finished", sessionId: "run:1" }]);
++  expect(config.id).toBe("boot:api");
++  controller.dispose();
++});
+diff --git a/src/features/plugins/workbench/adapter.ts b/src/features/plugins/workbench/adapter.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3447b05dea4d46ede8ec7739f80ca3c4a6ed5f14
+--- /dev/null
++++ b/src/features/plugins/workbench/adapter.ts
+@@ -0,0 +1,109 @@
++import { executeAction, getAction } from "@/platform/actions";
++import { call, commands } from "@/platform/ipc";
++import { useProject } from "@/platform/project";
++import { useDebugRunSessions } from "@/workbench/contributions";
++import { runWorkbenchService } from "@/workbench/runService";
++import { pluginsBackend } from "../backend";
++import { type WorkbenchPort } from "./controller";
++import { promptActuatorToken } from "./prompts";
++import { usePlugins } from "../store";
++import { preparePluginLaunch } from "./launch";
++
++export function validateHttpUrl(value: string): string {
++  const url = new URL(value);
++  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || /[\r\n]/.test(value))
++    throw new Error("Enter an HTTP(S) URL without credentials");
++  return url.toString();
++}
++
++export function createWorkbenchPort(): WorkbenchPort {
++  const debugSessions = () => useDebugRunSessions.getState().serviceSessions;
++  const debugSession = (id: string) => debugSessions().find((s) => `debug:${s.id}` === id);
++  return {
++    enabled: (id) => usePlugins.getState().plugins.some((p) => p.id === id && p.status === "active"),
++    workspace: () => {
++      const project = useProject.getState().project;
++      return project?.trusted === false ? undefined : project?.root;
++    },
++    targets: () => runWorkbenchService().targets(),
++    sessions: () => [
++      ...runWorkbenchService()
++        .sessions()
++        .map((s) => ({ id: s.id, status: s.status, httpPort: s.httpPort })),
++      ...debugSessions().map((s) => ({ id: `debug:${s.id}`, status: s.status })),
++    ],
++    start: async (original, debug, owner, onSession) => {
++      const root = useProject.getState().project?.root;
++      if (!root) throw new Error("Project is no longer open");
++      const config = preparePluginLaunch(original, owner, root);
++      const publish = () => {
++        for (const session of runWorkbenchService().sessions())
++          if (session.config.id === config.id) onSession?.(session.id);
++        for (const session of debugSessions()) if (session.config.id === config.id) onSession?.(`debug:${session.id}`);
++      };
++      const disposers = [runWorkbenchService().subscribe(publish), useDebugRunSessions.subscribe(publish)];
++      try {
++        if (!debug) return await runWorkbenchService().start(config);
++        if (!getAction("run.debugConfig") || !getAction("debug.startConfig"))
++          throw new Error("Java debugger is not available");
++        await executeAction("run.debugConfig", config);
++        const session = debugSessions().find((s) => s.config.id === config.id && s.status !== "terminated");
++        if (session) return `debug:${session.id}`;
++        return (
++          runWorkbenchService()
++            .sessions()
++            .find((s) => s.config.id === config.id && ["running", "starting"].includes(s.status))?.id ?? null
++        );
++      } finally {
++        disposers.forEach((dispose) => dispose());
++      }
++    },
++    stop: async (id) => {
++      if (id.startsWith("debug:")) {
++        const session = debugSession(id);
++        if (!session) throw new Error("Debug session is no longer available");
++        await session.stop();
++      } else await runWorkbenchService().stop(id);
++    },
++    console: (id) => {
++      if (id.startsWith("debug:")) {
++        debugSession(id)?.show();
++      } else {
++        runWorkbenchService().show(id);
++      }
++    },
++    profiles: (scope) =>
++      runWorkbenchService().prompt("Active Spring profiles (comma separated; blank clears the override)", scope.signal),
++    open: async (session, scope) => {
++      const root = useProject.getState().project?.root;
++      const value = await runWorkbenchService().prompt(
++        `Application URL${session.httpPort ? ` (blank = http://127.0.0.1:${session.httpPort}/)` : " (include scheme, port and context path)"}`,
++        scope.signal,
++      );
++      if (value === null || !scope.current() || useProject.getState().project?.root !== root) return;
++      const url = value.trim() || (session.httpPort ? `http://127.0.0.1:${session.httpPort}/` : "");
++      if (!url) throw new Error("Application URL is required");
++      await runWorkbenchService().openUrl(validateHttpUrl(url));
++    },
++    inspect: async (session, pluginId, scope) => {
++      const root = useProject.getState().project?.root;
++      const fallback = session.httpPort ? `http://127.0.0.1:${session.httpPort}/actuator` : null;
++      const selected = await runWorkbenchService().prompt(
++        `Actuator base URL${fallback ? ` (blank = ${fallback})` : " (e.g. http://127.0.0.1:8080/actuator)"}`,
++        scope.signal,
++      );
++      if (selected === null || !scope.current()) throw new Error("Live inspection cancelled");
++      if (useProject.getState().project?.root !== root) throw new Error("Project changed during live inspection");
++      const base = selected.trim() || fallback;
++      if (!base) throw new Error("Actuator URL is required");
++      const url = validateHttpUrl(base);
++      const token = await promptActuatorToken(scope.signal);
++      if (token === null || !scope.current() || useProject.getState().project?.root !== root)
++        throw new Error("Live inspection cancelled");
++      return JSON.parse(await call(commands.pluginLiveInspect(pluginId, url, token || null)));
++    },
++    reply: async (pluginId, reply) => {
++      await pluginsBackend().runCommand(pluginId, "host-response", JSON.stringify(reply));
++    },
++  };
++}
+diff --git a/src/features/plugins/workbench/controller.test.ts b/src/features/plugins/workbench/controller.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3310518cf4b7c5c58bc782e5ae7f4d590b2c9db3
+--- /dev/null
++++ b/src/features/plugins/workbench/controller.test.ts
+@@ -0,0 +1,268 @@
++import { describe, expect, it } from "vitest";
++import { WorkbenchController, withProfiles, type WorkbenchPort, type Request } from "./controller";
++import type { RunConfig } from "@/bindings";
++
++const config = (id = "boot:api"): RunConfig => ({
++  id,
++  name: id,
++  kind: "spring-boot",
++  command: "java",
++  args: ["-cp", "${classpath}", "demo.App"],
++  cwd: "/project/api",
++  env: {},
++  detected: true,
++  isTest: false,
++  debugAdapter: "java-debug",
++  params: { mainClass: "demo.App", activeProfiles: "old" },
++});
++function setup() {
++  let workspace = "/project";
++  const calls: string[] = [];
++  const replies: unknown[] = [];
++  const port: WorkbenchPort = {
++    workspace: () => workspace,
++    targets: async () => [config()],
++    sessions: () => [],
++    start: async (c, debug) => {
++      calls.push(`${debug ? "debug" : "run"}:${c.id}`);
++      return "session-1";
++    },
++    stop: async (id) => {
++      calls.push(`stop:${id}`);
++    },
++    console: (id) => {
++      calls.push(`console:${id}`);
++    },
++    profiles: async () => "dev,local",
++    open: async () => {},
++    inspect: async () => ({ beans: {} }),
++    reply: async (_id, value) => {
++      replies.push(value);
++    },
++  };
++  const controller = new WorkbenchController(port);
++  const request = (operation: string, payload: object = {}, pluginId = "spring"): Request => ({
++    pluginId,
++    workspace,
++    operation,
++    requestId: "r1",
++    payload: JSON.stringify(payload),
++  });
++  return {
++    controller,
++    port,
++    calls,
++    replies,
++    request,
++    switchProject: () => {
++      workspace = "/other";
++    },
++  };
++}
++describe("plugin workbench", () => {
++  it("keeps a saved fully qualified Maven Spring goal visible and launchable", async () => {
++    const s = setup();
++    s.port.targets = async () => [
++      {
++        ...config("saved:maven"),
++        kind: "maven",
++        command: "mvn",
++        detected: false,
++        args: ["org.springframework.boot:spring-boot-maven-plugin:3.5.0:run"],
++        params: {},
++      },
++    ];
++    await s.controller.handle(s.request("list-targets"));
++    expect(s.replies.at(-1)).toMatchObject({ data: [{ id: "saved:maven", runnable: true }] });
++    await s.controller.handle(s.request("start", { targetId: "saved:maven" }));
++    expect(s.calls).toEqual(["run:saved:maven"]);
++  });
++
++  it.each(["maven", "gradle"])(
++    "does not resolve an ambiguous detected %s task against two Spring mains",
++    async (kind) => {
++      const s = setup();
++      s.port.targets = async () => [
++        config("main:a"),
++        { ...config("main:b"), params: { mainClass: "demo.Other" } },
++        {
++          ...config("build:run"),
++          kind,
++          command: kind,
++          args: [kind === "maven" ? "spring-boot:run" : "bootRun"],
++          params: {},
++        },
++      ];
++      await s.controller.handle(s.request("list-targets"));
++      expect(s.replies.at(-1)).toMatchObject({
++        data: [{ runnable: true }, { runnable: true }, { state: "unresolved", runnable: false }],
++      });
++      await s.controller.handle(s.request("start", { targetId: "build:run" }));
++      expect(s.calls).toEqual([]);
++    },
++  );
++
++  it("accepts a fresh request id after reload while an old live request is still finishing", async () => {
++    const s = setup();
++    await s.controller.handle(s.request("start", { targetId: "boot:api" }));
++    s.replies.length = 0;
++    s.port.sessions = () => [{ id: "session-1", status: "running" }];
++    let finish!: (data: unknown) => void;
++    s.port.inspect = () =>
++      new Promise((resolve) => {
++        finish = resolve;
++      });
++    const pending = s.controller.handle(s.request("inspect", { sessionId: "session-1" }));
++    s.controller.invalidatePlugin("spring");
++    await s.controller.handle(s.request("list-targets"));
++    expect(s.replies).toHaveLength(1);
++    finish({ beans: {} });
++    await pending;
++    expect(s.replies).toHaveLength(1);
++  });
++
++  it.each(["reload", "project-switch"])("discards a pending live snapshot after %s", async (change) => {
++    const s = setup();
++    await s.controller.handle(s.request("start", { targetId: "boot:api" }));
++    s.replies.length = 0;
++    s.port.sessions = () => [{ id: "session-1", status: "running" }];
++    let finish!: (data: unknown) => void;
++    s.port.inspect = () =>
++      new Promise((resolve) => {
++        finish = resolve;
++      });
++    const pending = s.controller.handle(s.request("inspect", { sessionId: "session-1" }));
++    if (change === "reload") s.controller.invalidatePlugin("spring");
++    else s.switchProject();
++    finish({ beans: { fixture: "late data" } });
++    await pending;
++    expect(s.replies).toEqual([]);
++  });
++
++  it("lists the host's distinct targets without inventing sessions", async () => {
++    const s = setup();
++    await s.controller.handle(s.request("list-targets"));
++    expect(s.replies).toEqual([
++      {
++        requestId: "r1",
++        workspace: "/project",
++        operation: "list-targets",
++        data: [
++          {
++            id: "boot:api",
++            name: "boot:api",
++            module: "/project/api",
++            state: "stopped",
++            sessionId: null,
++            runnable: true,
++          },
++        ],
++        error: null,
++      },
++    ]);
++  });
++  it("keeps saved configuration intact when overriding active profiles", () => {
++    const original = config();
++    const next = withProfiles(original, "dev,local");
++    expect(original.params?.activeProfiles).toBe("old");
++    expect(next.params?.activeProfiles).toBe("dev,local");
++    expect(next.args).toContain("--spring.profiles.active=dev,local");
++    expect(() => withProfiles(original, "dev\nBAD")).toThrow(/profile/i);
++  });
++  it("only stops sessions owned by the requesting plugin", async () => {
++    const s = setup();
++    await s.controller.handle(s.request("start", { targetId: "boot:api" }));
++    await s.controller.handle(s.request("stop", { sessionId: "session-1" }, "other"));
++    expect(s.calls).toEqual(["run:boot:api"]);
++    expect(s.replies.at(-1)).toMatchObject({ error: expect.stringMatching(/owned/i) });
++    await s.controller.handle(s.request("stop", { sessionId: "session-1" }));
++    expect(s.calls.at(-1)).toBe("stop:session-1");
++  });
++  it("rejects arbitrary configurations from a guest", async () => {
++    const s = setup();
++    await s.controller.handle(s.request("start", { targetId: "shell:anything" }));
++    expect(s.calls).toEqual([]);
++    expect(s.replies.at(-1)).toMatchObject({ error: expect.stringMatching(/target/i) });
++  });
++  it("discards work after a workspace switch", async () => {
++    const s = setup();
++    s.port.targets = async () => {
++      s.switchProject();
++      return [config()];
++    };
++    await s.controller.handle(s.request("start", { targetId: "boot:api" }));
++    expect(s.calls).toEqual([]);
++    expect(s.replies).toEqual([]);
++  });
++  it("routes debug through the host and clears ownership when disposed", async () => {
++    const s = setup();
++    await s.controller.handle(s.request("debug", { targetId: "boot:api" }));
++    expect(s.calls).toEqual(["debug:boot:api"]);
++    s.controller.dispose();
++    await s.controller.handle(s.request("stop", { sessionId: "session-1" }));
++    expect(s.calls).toEqual(["debug:boot:api"]);
++  });
++  it("cancels a pending launch when its plugin is disabled", async () => {
++    const s = setup();
++    s.port.targets = async () => {
++      s.controller.removePlugin("spring");
++      return [config()];
++    };
++    await s.controller.handle(s.request("start", { targetId: "boot:api" }));
++    expect(s.calls).toEqual([]);
++    expect(s.replies).toEqual([]);
++  });
++  it("removes existing profile switches without disturbing other launch arguments", () => {
++    const original = config();
++    original.args.push("--spring.profiles.active", "old", "--server.port=8081");
++    original.params = {
++      ...original.params,
++      vmOptions: "-Xmx512m -Dspring.profiles.active=old",
++      programArgs: "--spring.profiles.active=old --app.flag=keep",
++    };
++    const next = withProfiles(original, "new");
++    expect(next.args).not.toContain("old");
++    expect(next.args).not.toContain("--spring.profiles.active");
++    expect(next.args).toContain("--server.port=8081");
++    expect(next.params?.vmOptions).not.toContain("spring.profiles.active=old");
++    expect(next.params?.programArgs).not.toContain("spring.profiles.active=old");
++    expect(original.params.vmOptions).toContain("spring.profiles.active=old");
++  });
++  it("shows aggregator build candidates as unresolved and refuses to launch them", async () => {
++    const s = setup();
++    s.port.targets = async () => [{ ...config(), kind: "maven", args: ["spring-boot:run"], params: {} }];
++    await s.controller.handle(s.request("list-targets"));
++    expect(s.replies.at(-1)).toMatchObject({ data: [{ state: "unresolved", runnable: false }] });
++    await s.controller.handle(s.request("start", { targetId: "boot:api" }));
++    expect(s.calls).toEqual([]);
++  });
++  it("owns a starting session before classpath resolution finishes", async () => {
++    const s = setup();
++    let finish!: (id: string) => void;
++    s.port.start = async (_c, _debug, _owner, onSession) => {
++      onSession?.("preparing");
++      return new Promise<string>((resolve) => {
++        finish = resolve;
++      });
++    };
++    s.port.sessions = () => [{ id: "preparing", status: "starting" }];
++    const launching = s.controller.handle(s.request("start", { targetId: "boot:api" }));
++    await Promise.resolve();
++    await Promise.resolve();
++    await s.controller.handle({ ...s.request("list-targets"), requestId: "r2" });
++    expect(s.replies.at(-1)).toMatchObject({ data: [{ state: "starting", sessionId: "preparing" }] });
++    await s.controller.handle({ ...s.request("stop", { sessionId: "preparing" }), requestId: "r3" });
++    expect(s.calls).toContain("stop:preparing");
++    finish("preparing");
++    await launching;
++  });
++  it("resolves a root build target against a root Spring main class", async () => {
++    const s = setup();
++    s.port.targets = async () => [
++      { ...config(), module: "", cwd: null },
++      { ...config("maven:run"), kind: "maven", args: ["spring-boot:run"], cwd: null, params: {} },
++    ];
++    await s.controller.handle(s.request("list-targets"));
++    expect(s.replies.at(-1)).toMatchObject({ data: [{ runnable: true }, { runnable: true }] });
++  });
++});
+diff --git a/src/features/plugins/workbench/controller.ts b/src/features/plugins/workbench/controller.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8dbe81692f6185c8bfac4b1b2da1761d1c56c6ff
+--- /dev/null
++++ b/src/features/plugins/workbench/controller.ts
+@@ -0,0 +1,240 @@
++import type { RunConfig } from "@/bindings";
++import { formatArgs, parseArgs } from "@/platform/commandLine";
++import { parseJavaArgs } from "@/platform/javaLaunch";
++
++export interface Request {
++  pluginId: string;
++  workspace: string;
++  operation: string;
++  requestId: string;
++  payload: string;
++}
++export interface Session {
++  id: string;
++  status: string;
++  httpPort?: number;
++}
++export interface OperationScope {
++  current(): boolean;
++  signal: AbortSignal;
++}
++
++export interface WorkbenchPort {
++  enabled?(pluginId: string): boolean;
++  workspace(): string | undefined;
++  targets(): Promise<RunConfig[]>;
++  sessions(): Session[];
++  start(config: RunConfig, debug: boolean, owner: string, onSession?: (id: string) => void): Promise<string | null>;
++  stop(id: string): Promise<void>;
++  console(id: string): void;
++  profiles(scope: OperationScope): Promise<string | null>;
++  open(session: Session, scope: OperationScope): Promise<void>;
++  inspect(session: Session, pluginId: string, scope: OperationScope): Promise<unknown>;
++  reply(pluginId: string, value: Reply): Promise<void>;
++}
++export interface Reply {
++  requestId: string;
++  workspace: string;
++  operation: string;
++  data: unknown;
++  error: string | null;
++}
++
++export function withProfiles(config: RunConfig, profiles: string): RunConfig {
++  if (profiles.length > 1024 || /[\r\n\x00]/.test(profiles)) throw new Error("Invalid active profiles");
++  const next = structuredClone(config);
++  next.params = { ...next.params, activeProfiles: profiles };
++  const strip = (args: string[]) => {
++    const result: string[] = [];
++    for (let i = 0; i < args.length; i++) {
++      const arg = args[i]!;
++      if (arg === "--spring.profiles.active") {
++        i++;
++        continue;
++      }
++      if (arg.startsWith("--spring.profiles.active=") || arg.startsWith("-Dspring.profiles.active=")) continue;
++      if (arg.startsWith("-Dspring-boot.run.profiles=")) {
++        if (profiles) result.push(`-Dspring-boot.run.profiles=${profiles}`);
++        continue;
++      }
++      result.push(arg);
++    }
++    return result;
++  };
++  const windows = typeof navigator !== "undefined" && /win/i.test(navigator.platform);
++  for (const key of ["vmOptions", "programArgs"] as const) {
++    const value = next.params[key];
++    if (value) next.params[key] = formatArgs(strip(parseArgs(value, windows)));
++  }
++  // Environment also supports Maven/Gradle forked Spring JVMs, without shell interpolation.
++  next.env = { ...next.env, SPRING_PROFILES_ACTIVE: profiles };
++  next.args = strip(next.args);
++  if (profiles && next.kind === "spring-boot") next.args.push(`--spring.profiles.active=${profiles}`);
++  return next;
++}
++
++export function isSpringTarget(c: RunConfig): boolean {
++  return (
++    !c.isTest &&
++    (c.kind === "spring-boot" ||
++      (c.kind === "maven" &&
++        c.args.some((a) => a === "spring-boot:run" || /:spring-boot-maven-plugin:[^:]*:run$/.test(a))) ||
++      (c.kind === "gradle" && c.args.some((a) => a === "bootRun" || a.endsWith(":bootRun"))))
++  );
++}
++
++function resolvedTarget(c: RunConfig, targets: RunConfig[]): boolean {
++  if (c.kind === "spring-boot") return !!(c.params?.mainClass || parseJavaArgs(c.args).mainClass);
++  if (!c.detected) return true;
++  const module = c.module || c.cwd || ".";
++  const mains = new Set(
++    targets
++      .filter((other) => other.kind === "spring-boot" && (other.module || other.cwd || ".") === module)
++      .map((other) => other.params?.mainClass || parseJavaArgs(other.args).mainClass)
++      .filter(Boolean),
++  );
++  return mains.size === 1;
++}
++
++/** One controller per window; no process or console output enters the WASM store. */
++export class WorkbenchController {
++  private owned = new Map<string, { pluginId: string; workspace: string; targetId: string }>();
++  private active = true;
++  private generation = 0;
++  private inflight = new Map<string, { pluginId: string; abort: AbortController }>();
++  private epochs = new Map<string, number>();
++  private launches = new Set<string>();
++  constructor(private port: WorkbenchPort) {}
++
++  reset() {
++    this.generation++;
++    for (const { abort } of this.inflight.values()) abort.abort();
++    this.inflight.clear();
++    this.owned.clear();
++    this.launches.clear();
++  }
++  dispose() {
++    this.active = false;
++    this.reset();
++  }
++  removePlugin(pluginId: string) {
++    this.invalidatePlugin(pluginId);
++    for (const [id, owner] of this.owned) if (owner.pluginId === pluginId) this.owned.delete(id);
++  }
++  invalidatePlugin(pluginId: string) {
++    this.epochs.set(pluginId, (this.epochs.get(pluginId) ?? 0) + 1);
++    for (const [key, request] of this.inflight) {
++      if (request.pluginId !== pluginId) continue;
++      this.inflight.delete(key);
++      request.abort.abort();
++    }
++  }
++
++  async handle(request: Request): Promise<void> {
++    const generation = this.generation;
++    const epoch = this.epochs.get(request.pluginId) ?? 0;
++    const abort = new AbortController();
++    const current = () =>
++      this.active &&
++      !abort.signal.aborted &&
++      generation === this.generation &&
++      epoch === (this.epochs.get(request.pluginId) ?? 0) &&
++      this.port.workspace() === request.workspace &&
++      this.port.enabled?.(request.pluginId) !== false;
++    if (!current()) return;
++    const key = `${generation}:${epoch}:${request.pluginId}\0${request.requestId}`;
++    if (this.inflight.has(key) || this.inflight.size >= 32) return;
++    this.inflight.set(key, { pluginId: request.pluginId, abort });
++    const scope = { current, signal: abort.signal };
++    const reply: Reply = {
++      requestId: request.requestId,
++      workspace: request.workspace,
++      operation: request.operation,
++      data: null,
++      error: null,
++    };
++    let launchKey: string | undefined;
++    try {
++      const payload: { targetId?: string; sessionId?: string; profiles?: string } = JSON.parse(request.payload);
++      if (!payload || typeof payload !== "object") throw new Error("Invalid request payload");
++      if (request.operation === "list-targets") {
++        const targets = (await this.port.targets()).filter(isSpringTarget);
++        if (!current()) return;
++        const sessions = this.port.sessions();
++        reply.data = targets.map((c) => {
++          const owned = [...this.owned].filter(
++            ([, o]) => o.pluginId === request.pluginId && o.workspace === request.workspace && o.targetId === c.id,
++          );
++          const session = owned
++            .map(([id]) => sessions.find((s) => s.id === id))
++            .filter((s): s is Session => !!s)
++            .at(-1);
++          const runnable = resolvedTarget(c, targets);
++          return {
++            id: c.id,
++            name: c.name,
++            module: c.cwd ?? request.workspace,
++            state: session?.status ?? (runnable ? "stopped" : "unresolved"),
++            sessionId: session?.id ?? null,
++            runnable,
++          };
++        });
++      } else if (["start", "debug", "profiles"].includes(request.operation)) {
++        const targets = await this.port.targets();
++        if (!current()) return;
++        let config = targets.find((c) => c.id === payload.targetId && isSpringTarget(c));
++        if (!config) throw new Error("Spring Boot launch target is unavailable");
++        if (!resolvedTarget(config, targets))
++          throw new Error("Launch target requires an explicit main class or user run configuration");
++        const candidateKey = `${generation}:${epoch}:${request.pluginId}:${config.id}`;
++        if (this.launches.has(candidateKey)) throw new Error("Launch is already being prepared");
++        launchKey = candidateKey;
++        this.launches.add(candidateKey);
++        let profiles = payload.profiles;
++        if (request.operation === "profiles") {
++          const selected = await this.port.profiles(scope);
++          if (!current() || selected === null) return;
++          profiles = selected;
++        }
++        if (profiles !== undefined) {
++          if (typeof profiles !== "string") throw new Error("Invalid active profiles");
++          config = withProfiles(config, profiles);
++        }
++        if (!current()) return;
++        const targetId = config.id;
++        const onSession = (id: string) => {
++          if (current()) this.owned.set(id, { pluginId: request.pluginId, workspace: request.workspace, targetId });
++        };
++        const id = await this.port.start(
++          config,
++          request.operation === "debug",
++          `${request.pluginId}:${request.workspace}`,
++          onSession,
++        );
++        if (!current()) return;
++        if (!id) throw new Error("Launch cancelled or no session was started; see the Run/Debug notifications");
++        this.owned.set(id, { pluginId: request.pluginId, workspace: request.workspace, targetId: config.id });
++        reply.data = { sessionId: id };
++      } else {
++        const id = payload.sessionId;
++        const owner = typeof id === "string" ? this.owned.get(id) : undefined;
++        if (!owner || owner.pluginId !== request.pluginId || owner.workspace !== request.workspace)
++          throw new Error("Session is not owned by this plugin in this workspace");
++        const session = this.port.sessions().find((s) => s.id === id);
++        if (request.operation === "stop") await this.port.stop(id!);
++        else if (!session) throw new Error("Run session is no longer available");
++        else if (request.operation === "console") this.port.console(id!);
++        else if (request.operation === "open") await this.port.open(session, scope);
++        else if (request.operation === "inspect")
++          reply.data = await this.port.inspect(session, request.pluginId, scope);
++        else throw new Error("Unsupported workbench operation");
++      }
++    } catch (e) {
++      reply.error = e instanceof Error ? e.message : String(e);
++    } finally {
++      this.inflight.delete(key);
++      if (launchKey) this.launches.delete(launchKey);
++    }
++    if (current()) await this.port.reply(request.pluginId, reply);
++  }
++}
+diff --git a/src/features/plugins/workbench/index.ts b/src/features/plugins/workbench/index.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a337d489c5632f0bd3b01aacb9ebca9ad8fa4908
+--- /dev/null
++++ b/src/features/plugins/workbench/index.ts
+@@ -0,0 +1,113 @@
++import type { PluginEvent } from "@/bindings";
++import { useProject } from "@/platform/project";
++import { notifications, registerOverlay, useDebugRunSessions } from "@/workbench/contributions";
++import { maybeRunWorkbenchService } from "@/workbench/runService";
++import { pluginsBackend } from "../backend";
++import { usePlugins } from "../store";
++import { WorkbenchController } from "./controller";
++import { createWorkbenchPort } from "./adapter";
++import { acceptTree, clearPluginTrees } from "./TreeWindow";
++import { ActuatorAuthDialog, cancelActuatorPrompt } from "./prompts";
++
++export function startWorkbenchBridge(): () => void {
++  const port = createWorkbenchPort();
++  const controller = new WorkbenchController(port);
++  let disposed = false;
++  let timer: ReturnType<typeof setTimeout> | undefined;
++  let refreshing = false;
++  const refresh = async () => {
++    if (disposed || refreshing || !port.workspace()) return;
++    refreshing = true;
++    try {
++      for (const plugin of usePlugins.getState().plugins) {
++        // Only workbench-capable plugins opting into refresh receive lifecycle refreshes.
++        if (
++          plugin.status === "active" &&
++          plugin.permissions.includes("tree-ui") &&
++          plugin.commands.some((c) => c.id === "refresh")
++        ) {
++          await pluginsBackend().runCommand(plugin.id, "refresh", null);
++        }
++      }
++    } catch (e) {
++      if (!disposed)
++        notifications().notify({
++          group: "plugins",
++          level: "warning",
++          title: "Dashboard refresh failed",
++          body: String(e),
++        });
++    } finally {
++      refreshing = false;
++    }
++  };
++  const schedule = () => {
++    if (timer !== undefined || disposed) return;
++    timer = setTimeout(() => {
++      timer = undefined;
++      void refresh();
++    }, 150);
++  };
++  const event = (e: PluginEvent) => {
++    if (e.type === "pluginReset") {
++      controller.invalidatePlugin(e.pluginId);
++      clearPluginTrees(e.pluginId);
++      cancelActuatorPrompt();
++      schedule();
++      return;
++    }
++    if (e.type !== "workbenchRequest" && e.type !== "treePublished") return;
++    if (disposed || e.workspace !== port.workspace()) return;
++    const plugin = usePlugins.getState().plugins.find((p) => p.id === e.pluginId && p.status === "active");
++    if (!plugin) return;
++    if (e.type === "treePublished") acceptTree(e);
++    else
++      void controller.handle(e).catch((error) => {
++        if (!disposed)
++          notifications().notify({
++            group: "plugins",
++            level: "warning",
++            title: "Dashboard request failed",
++            body: String(error),
++          });
++      });
++  };
++  const disposers = [
++    registerOverlay({ id: "plugin-actuator-auth", component: ActuatorAuthDialog }),
++    pluginsBackend().onEvent(event),
++    usePlugins.subscribe((s, previous) => {
++      if (s.plugins === previous.plugins) return;
++      for (const old of previous.plugins) {
++        const current = s.plugins.find((p) => p.id === old.id);
++        if (!current || current.status !== "active") {
++          clearPluginTrees(old.id);
++          // Reloaded components receive a fresh request sequence, but host-owned sessions persist.
++          controller.removePlugin(old.id);
++          cancelActuatorPrompt();
++        }
++      }
++      schedule();
++    }),
++    useProject.subscribe((s, previous) => {
++      if (s.project?.root !== previous.project?.root || s.project?.trusted !== previous.project?.trusted) {
++        controller.reset();
++        clearPluginTrees();
++        cancelActuatorPrompt();
++        schedule();
++      }
++    }),
++    maybeRunWorkbenchService()?.subscribe(schedule) ?? (() => {}),
++    useDebugRunSessions.subscribe((s, p) => {
++      if (s.serviceSessions !== p.serviceSessions) schedule();
++    }),
++  ];
++  schedule();
++  return () => {
++    disposed = true;
++    if (timer !== undefined) clearTimeout(timer);
++    disposers.forEach((dispose) => dispose());
++    controller.dispose();
++    clearPluginTrees();
++    cancelActuatorPrompt();
++  };
++}
+diff --git a/src/features/plugins/workbench/launch.test.ts b/src/features/plugins/workbench/launch.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e73e9178b38f9a05df1a345856cd512a3967d9c
+--- /dev/null
++++ b/src/features/plugins/workbench/launch.test.ts
+@@ -0,0 +1,34 @@
++import { expect, it } from "vitest";
++import type { RunConfig } from "@/bindings";
++import { preparePluginLaunch } from "./launch";
++
++const config: RunConfig = {
++  id: "gradle:bootRun",
++  name: "API",
++  kind: "gradle",
++  command: "gradlew.bat",
++  args: ["bootRun"],
++  cwd: null,
++  env: { KEEP: "value" },
++  detected: true,
++  isTest: false,
++  debugAdapter: "java-debug",
++};
++
++it("launches a detected Windows wrapper from the project instead of searching PATH", () => {
++  const next = preparePluginLaunch(config, "plugin-a", "D:/project");
++  expect(next.command).toBe("D:/project/gradlew.bat");
++  expect(next.args).toEqual(["bootRun"]);
++  expect(next.env).toEqual({ KEEP: "value" });
++  expect(config.command).toBe("gradlew.bat");
++});
++
++it("resolves wrappers relative to the module and preserves explicit command paths", () => {
++  expect(preparePluginLaunch({ ...config, cwd: "server", command: "mvnw" }, "plugin-a", "/project").command).toBe(
++    "/project/server/mvnw",
++  );
++  expect(
++    preparePluginLaunch({ ...config, cwd: "D:/external", command: "mvnw.cmd" }, "plugin-a", "C:/project").command,
++  ).toBe("D:/external/mvnw.cmd");
++  expect(preparePluginLaunch({ ...config, command: "java" }, "plugin-a", "/project").command).toBe("java");
++});
+diff --git a/src/features/plugins/workbench/launch.ts b/src/features/plugins/workbench/launch.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7eddea548a50399eea88746a4e37278a46a3070f
+--- /dev/null
++++ b/src/features/plugins/workbench/launch.ts
+@@ -0,0 +1,13 @@
++import type { RunConfig } from "@/bindings";
++
++/** Detected wrappers are project files; a bare wrapper name must not search PATH. */
++export function preparePluginLaunch(original: RunConfig, owner: string, workspace: string): RunConfig {
++  const config = structuredClone(original);
++  config.id = `plugin:${owner}:${original.id}`;
++  if (["gradlew", "gradlew.bat", "mvnw", "mvnw.cmd"].includes(config.command)) {
++    const cwd = config.cwd?.replace(/\\/g, "/") || workspace;
++    const directory = cwd.startsWith("/") || /^[a-z]:\//i.test(cwd) ? cwd : `${workspace}/${cwd}`;
++    config.command = `${directory.replace(/\/$/, "")}/${config.command}`;
++  }
++  return config;
++}
+diff --git a/src/features/plugins/workbench/lifecycle.test.tsx b/src/features/plugins/workbench/lifecycle.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..f3a4d320b19abbc1a7a24bdaff800c9402414852
+--- /dev/null
++++ b/src/features/plugins/workbench/lifecycle.test.tsx
+@@ -0,0 +1,65 @@
++import { act, render, screen } from "@testing-library/react";
++import { afterEach, expect, it } from "vitest";
++import { provideRunWorkbenchService } from "@/workbench/runService";
++import { createWorkbenchPort } from "./adapter";
++import { ActuatorAuthDialog, cancelActuatorPrompt } from "./prompts";
++
++let release: (() => void) | undefined;
++afterEach(() => {
++  release?.();
++  cancelActuatorPrompt();
++});
++
++function service() {
++  let submit!: (url: string) => void;
++  const opened: string[] = [];
++  release = provideRunWorkbenchService({
++    targets: async () => [],
++    sessions: () => [],
++    start: async () => null,
++    stop: async () => {},
++    show: () => {},
++    prompt: () =>
++      new Promise((resolve) => {
++        submit = resolve;
++      }),
++    openUrl: async (url) => {
++      opened.push(url);
++    },
++    subscribe: () => () => {},
++  });
++  let current = true;
++  const abort = new AbortController();
++  return {
++    port: createWorkbenchPort(),
++    opened,
++    submit: (url: string) => submit(url),
++    scope: { current: () => current, signal: abort.signal },
++    invalidate: () => {
++      current = false;
++      abort.abort();
++    },
++  };
++}
++
++it("cannot open a browser from a URL prompt belonging to an obsolete operation", async () => {
++  const s = service();
++  const pending = s.port.open({ id: "run:1", status: "running" }, s.scope);
++  s.invalidate();
++  s.submit("http://127.0.0.1:8080/");
++  await pending;
++  expect(s.opened).toEqual([]);
++});
++
++it("cannot open authentication or HTTP inspection after an obsolete URL prompt completes", async () => {
++  render(<ActuatorAuthDialog />);
++  const s = service();
++  const pending = s.port.inspect({ id: "run:1", status: "running" }, "spring", s.scope).catch(() => null);
++  s.invalidate();
++  await act(async () => {
++    s.submit("http://127.0.0.1:8080/actuator");
++    await Promise.resolve();
++  });
++  expect(screen.queryByLabelText("Bearer token")).toBeNull();
++  await pending;
++});
+diff --git a/src/features/plugins/workbench/prompts.module.css b/src/features/plugins/workbench/prompts.module.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbd895dfd26e86550424a158da9b1f85479afbcd
+--- /dev/null
++++ b/src/features/plugins/workbench/prompts.module.css
+@@ -0,0 +1,3 @@
++.body {
++  padding: var(--space-4);
++}
+diff --git a/src/features/plugins/workbench/prompts.test.tsx b/src/features/plugins/workbench/prompts.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd044f090a28a53cc3b0287eee298418e4fc523b
+--- /dev/null
++++ b/src/features/plugins/workbench/prompts.test.tsx
+@@ -0,0 +1,34 @@
++import { act, render, screen } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { expect, it } from "vitest";
++import { ActuatorAuthDialog, cancelActuatorPrompt, promptActuatorToken } from "./prompts";
++
++it("permits anonymous Actuator inspection without offering to save a secret", async () => {
++  render(<ActuatorAuthDialog />);
++  let result: Promise<string | null>;
++  act(() => {
++    result = promptActuatorToken();
++  });
++  expect(screen.getByLabelText("Bearer token")).toHaveAttribute("type", "password");
++  expect(screen.queryByRole("checkbox")).toBeNull();
++  await userEvent.click(screen.getByRole("button", { name: "Inspect" }));
++  await expect(result!).resolves.toBe("");
++});
++
++it("clears a typed bearer token when another inspection replaces the prompt", async () => {
++  render(<ActuatorAuthDialog />);
++  let first!: Promise<string | null>;
++  let second!: Promise<string | null>;
++  act(() => {
++    first = promptActuatorToken();
++  });
++  await userEvent.type(screen.getByLabelText("Bearer token"), "fixture-only");
++  act(() => {
++    second = promptActuatorToken();
++  });
++  await expect(first).resolves.toBeNull();
++  expect(screen.getByLabelText("Bearer token")).toHaveValue("");
++  act(() => cancelActuatorPrompt());
++  await expect(second).resolves.toBeNull();
++  expect(screen.queryByLabelText("Bearer token")).toBeNull();
++});
+diff --git a/src/features/plugins/workbench/prompts.tsx b/src/features/plugins/workbench/prompts.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed227771735cd6ea07b1dba1cf4007d0d3525679
+--- /dev/null
++++ b/src/features/plugins/workbench/prompts.tsx
+@@ -0,0 +1,76 @@
++import { useState } from "react";
++import { create } from "zustand";
++import { Dialog, Input } from "@/ui";
++import { T } from "@/ui/T";
++import styles from "./prompts.module.css";
++
++const useAuth = create<{ resolve: ((token: string | null) => void) | null; request: number }>(() => ({
++  resolve: null,
++  request: 0,
++}));
++export function cancelActuatorPrompt() {
++  const resolve = useAuth.getState().resolve;
++  useAuth.setState({ resolve: null });
++  resolve?.(null);
++}
++export function promptActuatorToken(signal?: AbortSignal): Promise<string | null> {
++  if (signal?.aborted) return Promise.resolve(null);
++  cancelActuatorPrompt();
++  return new Promise((resolve) => {
++    const complete = (value: string | null) => {
++      signal?.removeEventListener("abort", cancel);
++      resolve(value);
++    };
++    const cancel = () => {
++      if (useAuth.getState().resolve === complete) cancelActuatorPrompt();
++    };
++    signal?.addEventListener("abort", cancel, { once: true });
++    useAuth.setState((s) => ({ resolve: complete, request: s.request + 1 }));
++  });
++}
++function Form({ resolve }: { resolve: (token: string | null) => void }) {
++  const [token, setToken] = useState("");
++  const done = (value: string | null) => {
++    useAuth.setState({ resolve: null });
++    resolve(value);
++  };
++  return (
++    <Dialog
++      open
++      title="Actuator Authentication"
++      width={440}
++      onClose={() => done(null)}
++      buttons={[
++        { label: "Inspect", role: "default", onClick: () => done(token) },
++        { label: "Cancel", role: "cancel" },
++      ]}
++    >
++      <div className={styles.body}>
++        <p>
++          <T>
++            Leave the bearer token blank for anonymous access. The token is used for this inspection and is never saved.
++          </T>
++        </p>
++        <Input
++          autoFocus
++          autoComplete="off"
++          type="password"
++          aria-label="Bearer token"
++          value={token}
++          onChange={(e) => setToken(e.target.value)}
++          onKeyDown={(e) => {
++            if (e.key === "Enter") {
++              e.preventDefault();
++              done(token);
++            }
++          }}
++        />
++      </div>
++    </Dialog>
++  );
++}
++export function ActuatorAuthDialog() {
++  const resolve = useAuth((s) => s.resolve);
++  const request = useAuth((s) => s.request);
++  return resolve ? <Form key={request} resolve={resolve} /> : null;
++}
+diff --git a/src/features/run/dialogs.test.tsx b/src/features/run/dialogs.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9e18cceea55370f98041d395871d4a3c5653b17
+--- /dev/null
++++ b/src/features/run/dialogs.test.tsx
+@@ -0,0 +1,36 @@
++import { act, render, screen } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { expect, it } from "vitest";
++import { promptValue, RunDialogsOverlay } from "./dialogs";
++
++it("dismisses an aborted request's value prompt and resolves cancellation", async () => {
++  render(<RunDialogsOverlay />);
++  const controller = new AbortController();
++  let result!: Promise<string | null>;
++  act(() => {
++    result = promptValue("Actuator base URL", controller.signal);
++  });
++  expect(screen.getByLabelText("Value")).toBeVisible();
++  act(() => controller.abort());
++  expect(screen.queryByLabelText("Value")).toBeNull();
++  await expect(result).resolves.toBeNull();
++});
++
++it("does not dismiss a newer unrelated prompt when an old request is aborted", async () => {
++  render(<RunDialogsOverlay />);
++  const controller = new AbortController();
++  let first!: Promise<string | null>;
++  let second!: Promise<string | null>;
++  act(() => {
++    first = promptValue("Old request", controller.signal);
++  });
++  act(() => {
++    second = promptValue("New request");
++  });
++  act(() => controller.abort());
++  expect(screen.getByText("New request")).toBeVisible();
++  await userEvent.type(screen.getByLabelText("Value"), "new value");
++  await userEvent.click(screen.getByRole("button", { name: "OK" }));
++  await expect(second).resolves.toBe("new value");
++  await expect(first).resolves.toBeNull();
++});
+diff --git a/src/features/run/dialogs.tsx b/src/features/run/dialogs.tsx
+index 3c7e53e9ac6decc17f2e682fa0d4d2bed1655bbb..06d6f368518bff4eaaf01f7aed2ac44750c21f8d 100644
+--- a/src/features/run/dialogs.tsx
++++ b/src/features/run/dialogs.tsx
+@@ -72,8 +72,20 @@ export async function confirmTerminate(name: string): Promise<boolean> {
+ }
+ 
+ /** Asks for the value of `$Prompt$`; null when cancelled. */
+-export function promptValue(title: string): Promise<string | null> {
+-  return new Promise((resolve) => useRunDialog.setState({ pending: { title, resolve } }));
++export function promptValue(title: string, signal?: AbortSignal): Promise<string | null> {
++  if (signal?.aborted) return Promise.resolve(null);
++  return new Promise((resolve) => {
++    const complete = (value: string | null) => {
++      signal?.removeEventListener("abort", cancel);
++      resolve(value);
++    };
++    const cancel = () => {
++      if (useRunDialog.getState().pending?.resolve === complete) close();
++      complete(null);
++    };
++    signal?.addEventListener("abort", cancel, { once: true });
++    useRunDialog.setState({ pending: { title, resolve: complete } });
++  });
+ }
+ 
+ /** Asks for the SSH password or key passphrase of a run target (`message`: the backend's error); null when cancelled. */
+diff --git a/src/features/run/index.ts b/src/features/run/index.ts
+index cd2fcd0d3e1a441f8d3716c49a935f6d95ac3fc7..1db3209b6b05ac288560a24d4ddc8f2239e26c38 100644
+--- a/src/features/run/index.ts
++++ b/src/features/run/index.ts
+@@ -73,6 +73,7 @@ import {
+ } from "./store";
+ import { compoundTargets, selectedTarget } from "./sessionTargets";
+ import { tx } from "@/platform/i18n";
++import { registerRunWorkbenchService } from "./workbenchService";
+ 
+ function hasProject() {
+   return !!useProject.getState().project;
+@@ -259,6 +260,7 @@ function scheduleReload() {
+ 
+ export function activate(): () => void {
+   const disposers: Array<() => void> = [
++    registerRunWorkbenchService(),
+     registerToolWindow({
+       id: "run",
+       title: "Run",
+diff --git a/src/features/run/workbenchService.ts b/src/features/run/workbenchService.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a94902fbb73da297caed980ae15809662b58c220
+--- /dev/null
++++ b/src/features/run/workbenchService.ts
+@@ -0,0 +1,27 @@
++import { toolWindowService } from "@/workbench/contributions";
++import { provideRunWorkbenchService } from "@/workbench/runService";
++import { promptValue } from "./dialogs";
++import { openUrl } from "./navigate";
++import { loadConfigs, startRun, stopSession, useRun } from "./store";
++
++export function registerRunWorkbenchService(): () => void {
++  return provideRunWorkbenchService({
++    targets: async () => {
++      if (!useRun.getState().loaded) await loadConfigs();
++      return useRun.getState().configs;
++    },
++    sessions: () => useRun.getState().sessions,
++    start: async (config) => (await startRun(config))?.id ?? null,
++    stop: stopSession,
++    show: (id) => {
++      useRun.setState({ activeSession: id });
++      toolWindowService().show("run", true);
++    },
++    prompt: promptValue,
++    openUrl,
++    subscribe: (listener) =>
++      useRun.subscribe((s, previous) => {
++        if (s.sessions !== previous.sessions || s.configs !== previous.configs) listener();
++      }),
++  });
++}
+diff --git a/src/platform/locales/actionTitles.test.ts b/src/platform/locales/actionTitles.test.ts
+index 18274c970f2b2ad4391b12b6f65acd4970ade18f..3b22728ed2102c08aaf9eca76d901808b107fba9 100644
+--- a/src/platform/locales/actionTitles.test.ts
++++ b/src/platform/locales/actionTitles.test.ts
+@@ -4,7 +4,7 @@ import ts from "typescript";
+ import { expect, it } from "vitest";
+ import zh from "./text/zh.json";
+ 
+-const root = fileURLToPath(new URL("../../../", import.meta.url));
++const root = fileURLToPath(new URL("../../../", import.meta.url)).replace(/\\/g, "/");
+ const config = ts.readConfigFile(`${root}tsconfig.json`, ts.sys.readFile);
+ const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, root);
+ const program = ts.createProgram(parsed.fileNames, parsed.options);
+diff --git a/src/platform/locales/text/zh.json b/src/platform/locales/text/zh.json
+index 7760826c1e00b79607377eb8a736d777e6b280d3..88cbb8d5bc1db5ac5257ffe34a441da57e6c8b97 100644
+--- a/src/platform/locales/text/zh.json
++++ b/src/platform/locales/text/zh.json
+@@ -5589,5 +5589,11 @@
+   "This Go file belongs to no package of the workspace: code insight is limited.": "此 Go 文件不属于工作区中的任何包：代码洞察功能受限。",
+   "This Rust file is not included in any crate: rust-analyzer can't offer code insight for it.": "此 Rust 文件未包含在任何 crate 中：rust-analyzer 无法为它提供代码洞察。",
+   "Reload Maven Projects": "重新加载 Maven 项目",
+-  "Reload Gradle Project": "重新加载 Gradle 项目"
++  "Reload Gradle Project": "重新加载 Gradle 项目",
++  "Dashboard refresh failed": "仪表板刷新失败",
++  "Dashboard request failed": "仪表板请求失败",
++  "Actuator Authentication": "Actuator 身份验证",
++  "Bearer token": "Bearer 令牌",
++  "Leave the bearer token blank for anonymous access. The token is used for this inspection and is never saved.": "匿名访问时请将 Bearer 令牌留空。令牌仅用于本次检查，不会保存。",
++  "No data. Refresh the dashboard to load this project.": "暂无数据。请刷新仪表板以加载此项目。"
+ }
+diff --git a/src/workbench/runService.ts b/src/workbench/runService.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce7c589b47856e42ddf165b68a4b4dc60d8dd1dc
+--- /dev/null
++++ b/src/workbench/runService.ts
+@@ -0,0 +1,38 @@
++import type { RunConfig } from "@/bindings";
++
++export interface WorkbenchRunSession {
++  id: string;
++  config: RunConfig;
++  status: string;
++  httpPort?: number;
++}
++
++/** Run feature operations available to other features without importing its store. */
++export interface RunWorkbenchService {
++  targets(): Promise<RunConfig[]>;
++  sessions(): WorkbenchRunSession[];
++  start(config: RunConfig): Promise<string | null>;
++  stop(id: string): Promise<void>;
++  show(id: string): void;
++  prompt(label: string, signal?: AbortSignal): Promise<string | null>;
++  openUrl(url: string): Promise<void>;
++  subscribe(listener: () => void): () => void;
++}
++
++let service: RunWorkbenchService | undefined;
++
++export function provideRunWorkbenchService(value: RunWorkbenchService): () => void {
++  service = value;
++  return () => {
++    if (service === value) service = undefined;
++  };
++}
++
++export function runWorkbenchService(): RunWorkbenchService {
++  if (!service) throw new Error("Run service is not available");
++  return service;
++}
++
++export function maybeRunWorkbenchService(): RunWorkbenchService | undefined {
++  return service;
++}
+diff --git a/wit/plugin.wit b/wit/plugin.wit
+index 707d8bd919c66a84bbf91feda15659a333431ac5..6e76e4c62a5653b9a44aeec4819a4c0bbc2b290e 100644
+--- a/wit/plugin.wit
++++ b/wit/plugin.wit
+@@ -69,6 +69,12 @@ interface host {
+ 
+     /// Registers a theme from JSON: {"id","name","kind":"dark"|"light","tokens":{"--var":"value"}}.
+     register-theme: func(definition: string) -> result<_, string>;
++
++    /// Optional workbench imports; older components keep the same guest exports.
++    /// Requests return immediately and complete through `host-response` commands.
++    workbench-request: func(operation: string, request-id: string, payload: string) -> result<_, string>;
++    /// Declarative tree, rendered by the host. Requires tree-ui and project-read.
++    publish-tree: func(id: string, title: string, nodes-json: string) -> result<_, string>;
+ }
+ 
+ world plugin {

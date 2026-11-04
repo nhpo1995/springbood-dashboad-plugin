@@ -1,6 +1,9 @@
-param([switch]$SkipFrontend, [switch]$SkipBindings, [int]$Jobs = 8)
+param([switch]$SkipFrontend, [switch]$SkipBindings, [int]$Jobs = 8, [string]$HostPath = '')
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path $PSScriptRoot -Parent
+if (-not $HostPath) { $HostPath = Join-Path $taskRoot 'openidea-host' }
+$HostPath = (Resolve-Path -LiteralPath $HostPath).Path
+if (-not (Test-Path -LiteralPath (Join-Path $HostPath 'src-tauri/Cargo.toml'))) { throw "Not an OpenIDEA host checkout: $HostPath" }
 $taskMapped = $false
 $taskOriginalEnv = @{}
 foreach ($taskKey in @('CARGO_HOME','RUSTUP_HOME','PATH','CARGO_BUILD_JOBS','AWS_LC_SYS_CFLAGS')) {
@@ -25,7 +28,7 @@ if (Test-Path "$taskCargoHome/bin/cargo.exe") {
     $env:PATH = "$taskCargoHome/bin;$env:PATH"
 }
 $env:CARGO_BUILD_JOBS = "$Jobs"
-Push-Location (Join-Path $taskRoot 'openidea-host')
+Push-Location $HostPath
 try {
     if (-not $SkipBindings) {
         & cargo test -p openidea --test export_bindings

@@ -1,10 +1,33 @@
 # Spring Boot Dashboard for openIDEA
 
-This port requires the modified openIDEA host in this workspace. The unmodified API 0.1 host cannot load the new workbench permissions/imports. The VS Code extension remains usable in the parent repository.
+This custom port requires the companion modified OpenIDEA host, based on upstream v0.1.35 and tagged `v0.1.35-spring.2`. The unmodified API 0.1 host cannot load the new workbench permissions/imports. The VS Code extension remains usable in the parent repository.
+
+## OpenIDEA v0.1.35 migration
+
+The custom host is based on upstream tag `v0.1.35`, commit `eefe166cf73b23bafaddc72917b4fb8f7c76cfae`, in the sibling `../openidea` checkout. The original `openidea-host` and its patch remain references for the earlier base. Current migration and verification status is recorded in `../docs/superpowers/plans/2026-11-04-openidea-0135-custom-progress.md`; older test results do not establish compatibility with the new build.
+
+From the dashboard repository, select the new host explicitly:
+
+```powershell
+./scripts/build-openidea-plugin.ps1
+./scripts/build-openidea-host.ps1 -HostPath ../openidea
+./scripts/verify-openidea-live.ps1 -HostPath ../openidea
+./scripts/build-openidea-release.ps1 -HostPath ../openidea
+```
+
+The existing host build/live scripts still default to `openidea-host` when `-HostPath` is omitted. The release script defaults to the new sibling checkout and requires its custom Tauri configuration. It builds an unsigned Windows NSIS installer for a separate application identity; it does not install it. The plugin remains a separate ZIP installed through Settings > Plugins > Install Plugin from Disk.
+
+For native component tests in the sibling host, set the package location explicitly before running Cargo:
+
+```powershell
+$env:SPRING_DASHBOARD_PACKAGE = (Resolve-Path ./openidea-plugin/dist/spring-boot-dashboard).Path
+cargo test --manifest-path ../openidea/Cargo.toml -p ide-plugin
+```
 
 ## Functionality
 
-- Apps: host-detected Maven/Gradle Spring Boot launch targets, status, Run, Run with Profile, Stop and Show Console.
+- Apps: a compact module tree with host-detected Maven/Gradle Spring Boot launch targets, Run, Run with Profile, Stop and Show Console.
+- Beans and Endpoint Mappings: discover common Spring annotations and literal request paths in Java source, grouped by module. Click an item to open its declaration without starting the app. Dynamic paths, composed annotations and inherited mappings are not fully resolved.
 - Debug: delegates to openIDEA's Java debugger, including its existing JDTLS/classpath setup and Maven/Gradle debug-agent path. Breakpoints and variables remain in the host Debug tool window.
 - Open in Browser: accepts an explicit HTTP(S) address; offers the detected server port when available.
 - Live Data: takes an HTTP Actuator snapshot of Beans, Endpoints, Properties and JVM memory (`used`, `committed`, `max`). Expand nested data in the Spring Live Data tool window. Refresh the snapshot with Inspect Live Data.
