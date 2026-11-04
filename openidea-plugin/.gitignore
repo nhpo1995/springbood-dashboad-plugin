@@ -1,0 +1,6 @@
+/target/
+/dist/
+/fixtures/maven/target/
+/fixtures/gradle/build/
+/fixtures/gradle/.gradle/
+/fixtures/*/.openidea/

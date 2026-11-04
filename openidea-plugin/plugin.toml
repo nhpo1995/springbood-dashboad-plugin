@@ -1,0 +1,13 @@
+id = "spring-boot-dashboard"
+name = "Spring Boot Dashboard"
+version = "0.1.0"
+description = "Manage, debug and inspect Spring Boot applications. Requires the extended openIDEA host."
+authors = ["Spring Boot Dashboard contributors"]
+openidea-api = "0.1"
+wasm = "dist/plugin.wasm"
+permissions = ["project-read", "tree-ui", "run-access", "debug-access", "live-access"]
+
+[[contributes.commands]]
+id = "refresh"
+title = "Spring Boot: Refresh Dashboard"
+category = "Spring Boot Dashboard"
